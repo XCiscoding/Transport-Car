@@ -21,10 +21,10 @@ git clone --branch chassis --single-branch https://github.com/XCiscoding/Transpo
 
 ## 从 `main.c` 调用底盘
 
-- [固件入口 `Core/Src/main.c`](https://github.com/XCiscoding/Transport-Car/blob/chassis/Core/Src/main.c) 已初始化电机和 IMU，并在启动和主循环调用任务层。
+- [固件入口 `Core/Src/main.c`](https://github.com/XCiscoding/Transport-Car/blob/chassis/Core/Src/main.c) 调用 `chassis_app.c` 完成初始化、等待启动和运行调度。
 - [厘米移动接口 `Core/Inc/chassis_move.h`](https://github.com/XCiscoding/Transport-Car/blob/chassis/Core/Inc/chassis_move.h) 提供 `Chassis_MoveCm(x_rpm, y_rpm, distance_cm)` 和 `Chassis_Service()`。命令必须恰有一个轴的速度非零，距离用正整数厘米。返回 1 表示接受命令，完成或失败由服务函数返回。
 - 自定义入口沿用现有电机与 IMU 初始化，按动作触发提交一次移动请求。主循环先执行 `ImuMs901m_Service()`，再推进 `Chassis_Service()`。现有 `Mission_Service()` 已负责推进底盘，直接接入时由一处主循环负责调用。
-- [旧任务表 `Core/Src/mission.c`](https://github.com/XCiscoding/Transport-Car/blob/chassis/Core/Src/mission.c) 演示了如何提交动作和处理状态。默认固件在 IMU 就绪后会执行旧车七段路线。新车试动前应核对主控、驱动、轮序和计步方式，并选用确认过的单段配置。
+- [旧任务表 `Core/Src/mission.c`](https://github.com/XCiscoding/Transport-Car/blob/chassis/Core/Src/mission.c) 演示了如何提交动作和处理状态。旧车七段路线保存在任务档。默认固件使用单段调试档，上电待命，KEY0 释放后再次按下只运行一段，结束后停车。运行档和标定位置见[底盘使用说明](https://github.com/XCiscoding/Transport-Car/blob/chassis/README.md#调试入口与整车任务入口)。
 
 ## 当前验收范围
 
