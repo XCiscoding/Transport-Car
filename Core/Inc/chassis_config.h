@@ -6,11 +6,17 @@
  * CAL是calibration（校准）的缩写；1.0表示不修正。每轮调试只修改一种
  * 参数：轮径/传动结构、X或Y距离校准、路线速度上限。
  */
+/* 以下标定沿用旧底盘基线，换轮后按新车实测更新。 */
 #define CHASSIS_WHEEL_DIAMETER_MM          70.0f
 #define CHASSIS_MOTOR_TO_WHEEL_RATIO        1.0f
 #define CHASSIS_X_CAL                        0.922f
 #define CHASSIS_Y_CAL                        0.90f
 #define CHASSIS_ROUTE_MAX_SPEED_RPM        120.0f
+
+/* 单段调试命令：恰有一个轴的速度非零，目标距离为正整数厘米。 */
+#define CHASSIS_SINGLE_SEGMENT_X_RPM          0
+#define CHASSIS_SINGLE_SEGMENT_Y_RPM         25
+#define CHASSIS_SINGLE_SEGMENT_DISTANCE_CM   10U
 
 /* 厘米路线安全时序；具体X/Y速度和距离由任务层函数调用给出。 */
 #define CHASSIS_ROUTE_STABILIZE_MS               3000U

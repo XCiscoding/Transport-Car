@@ -44,8 +44,7 @@ static const MissionStep mission_plan[] = {
 #define MISSION_PLAN_COUNT ((uint32_t)(sizeof(mission_plan) / sizeof(mission_plan[0])))
 
 static uint32_t mission_index;
-static uint8_t mission_finished;
-static uint8_t mission_failed;
+static MissionStatus mission_status = MISSION_IDLE;
 static uint8_t mission_current_node;
 
 /**
@@ -79,28 +78,34 @@ static uint8_t Mission_StartCurrent(void)
         }
         if (step->action == MISSION_ACTION_TASK_STOP) {
             Chassis_Stop();
-            mission_finished = 1U;
+            mission_status = MISSION_COMPLETE;
             return 1U;
         }
         return 0U;
     }
 
-    mission_finished = 1U;
-    return 1U;
+    return 0U;
 }
 
 /**
- * @brief 复位任务推进状态并启动首段；不直接提交底盘底层命令。
- * @return 1表示首个任务步骤被接受；0表示初始化失败。
+ * @brief 清空路线进度并进入待命，保留底盘控制权给应用入口。
  */
-uint8_t Mission_Init(void)
+void Mission_Init(void)
 {
     mission_index = 0U;
-    mission_finished = 0U;
-    mission_failed = 0U;
     mission_current_node = MISSION_NODE_NONE;
+    mission_status = MISSION_IDLE;
+}
+
+/** @brief 只有待命任务可以接受一次启动请求。 */
+uint8_t Mission_Start(void)
+{
+    if (mission_status != MISSION_IDLE) {
+        return 0U;
+    }
+    mission_status = MISSION_IN_PROGRESS;
     if (Mission_StartCurrent() == 0U) {
-        mission_failed = 1U;
+        mission_status = MISSION_FAILED;
         Chassis_Stop();
         return 0U;
     }
@@ -115,30 +120,24 @@ MissionStatus Mission_Service(void)
 {
     ChassisMoveStatus status;
 
-    if (mission_failed != 0U) {
-        Chassis_Stop();
-        return MISSION_FAILED;
-    }
-    if (mission_finished != 0U) {
-        Chassis_Stop();
-        return MISSION_COMPLETE;
+    if (mission_status != MISSION_IN_PROGRESS) {
+        return mission_status;
     }
 
     status = Chassis_Service();
     if (status == CHASSIS_MOVE_FAILED) {
-        mission_failed = 1U;
+        mission_status = MISSION_FAILED;
         Chassis_Stop();
-        return MISSION_FAILED;
+        return mission_status;
     }
     if (status != CHASSIS_MOVE_COMPLETE) {
         return MISSION_IN_PROGRESS;
     }
 
     mission_index++;
-    if (mission_index >= MISSION_PLAN_COUNT || Mission_StartCurrent() == 0U) {
-        mission_failed = (mission_finished == 0U) ? 1U : 0U;
+    if (Mission_StartCurrent() == 0U) {
+        mission_status = MISSION_FAILED;
         Chassis_Stop();
     }
-    return (mission_failed != 0U) ? MISSION_FAILED :
-           (mission_finished != 0U) ? MISSION_COMPLETE : MISSION_IN_PROGRESS;
+    return mission_status;
 }

@@ -56,7 +56,7 @@
 #define MOTOR4_REVERSE_GPIO_POLARITY         1U
 
 /* 学长配套PCB的KEY0，低电平表示按下。 */
-#define MOTOR_TEST_KEY_PORT                 GPIOB
-#define MOTOR_TEST_KEY_PIN                  GPIO_PIN_10
+#define CHASSIS_START_KEY_PORT               GPIOB
+#define CHASSIS_START_KEY_PIN                GPIO_PIN_10
 
 #endif /* MOTOR_BOARD_CONFIG_H */

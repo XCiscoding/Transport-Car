@@ -29,21 +29,16 @@
 #include "imu_ms901m.h"
 #include "chassis.h"
 #include "chassis_heading.h"
-#elif APP_PROFILE_CM_ROUTE_TEST || APP_PROFILE_VISION_DISTANCE_ALIGN
+#elif APP_PROFILE_CHASSIS_SINGLE_SEGMENT || APP_PROFILE_CM_ROUTE_TEST
+#include "chassis_app.h"
+#elif APP_PROFILE_VISION_DISTANCE_ALIGN
 #include "motor.h"
 #include "imu_ms901m.h"
 #include "chassis.h"
 #include "chassis_heading.h"
 #include "chassis_move.h"
-#if APP_PROFILE_CM_ROUTE_TEST || APP_PROFILE_VISION_DISTANCE_ALIGN
 #include "vision.h"
-#endif
-#if APP_PROFILE_VISION_DISTANCE_ALIGN
 #include "vision_controller.h"
-#endif
-#if APP_PROFILE_CM_ROUTE_TEST
-#include "mission.h"
-#endif
 #elif APP_PROFILE_PASSIVE_VISION_REPORT
 #include "vision.h"
 #include "vision_controller_observer.h"
@@ -92,6 +87,11 @@
 #define APP_CONSTANT_HEADING_HOLD_MARKER 0x484F4C44U
 #endif
 
+#if APP_PROFILE_CHASSIS_SINGLE_SEGMENT
+/** RAM中的单段底盘调试标记：ASCII "CMS1"。 */
+#define APP_CHASSIS_SINGLE_SEGMENT_MARKER 0x434D5331U
+#endif
+
 #if APP_PROFILE_CM_ROUTE_TEST || APP_PROFILE_VISION_DISTANCE_ALIGN
 /** RAM中的活动画像标记：ASCII "CMR1"。 */
 #define APP_CM_ROUTE_TEST_MARKER 0x434D5231U
@@ -134,7 +134,8 @@ static uint32_t motor_test_state_started_at = 0U;
 #endif
 
 #if APP_PROFILE_IMU_SHORT_REGRESSION || APP_PROFILE_CONSTANT_HEADING_HOLD || \
-    APP_PROFILE_CM_ROUTE_TEST || APP_PROFILE_VISION_DISTANCE_ALIGN
+    APP_PROFILE_CHASSIS_SINGLE_SEGMENT || APP_PROFILE_CM_ROUTE_TEST || \
+    APP_PROFILE_VISION_DISTANCE_ALIGN
 #define APP_IMU_SHORT_REGRESSION_MARKER 0x494D5531U
 volatile uint32_t app_runtime_profile_marker = 0U;
 #endif
@@ -689,9 +690,8 @@ static void VisionAlign_Service(void)
  * @brief 初始化平台并只启动当前应用配置所拥有的模块。
  *
  * 一次性脉冲档只运行四路STEP/DIR/EN证明；IMU短回归档初始化同一电机
- * 后端后持续全停；恒速HOLD档只运行一次100 RPM测试；厘米路线档在IMU
- * 建零后按数据表顺序运行单轴厘米段，并在每段停车完成后才进入下一段。
- * 视觉、主动转向和USART3电机协议均与当前画像隔离。
+ * 后端后持续全停；恒速HOLD档只运行一次100 RPM测试。默认单段调试
+ * 和整车任务档均由 ChassisApp 等待明确启动，再由各自入口拥有底盘推进。
  * @retval int 本嵌入式入口不返回。
   */
 int main(void)
@@ -726,25 +726,16 @@ int main(void)
   Chassis_Init();
   app_runtime_profile_marker = APP_CONSTANT_HEADING_HOLD_MARKER;
   ConstantHold_Init();
-#elif APP_PROFILE_CM_ROUTE_TEST
-
-  if (Motor_Init() != HAL_OK)
+#elif APP_PROFILE_CHASSIS_SINGLE_SEGMENT || APP_PROFILE_CM_ROUTE_TEST
+  if (ChassisApp_Init() == 0U)
   {
     Error_Handler();
   }
-  Motor_StopAll();
-  ImuMs901m_Init();
-  ChassisHeading_Init();
-  Chassis_Init();
+#if APP_PROFILE_CHASSIS_SINGLE_SEGMENT
+  app_runtime_profile_marker = APP_CHASSIS_SINGLE_SEGMENT_MARKER;
+#else
   app_runtime_profile_marker = APP_CM_ROUTE_TEST_MARKER;
-  Vision_Init();
-  Vision_EnableReceiveOnly();
-
-  if (Mission_Init() == 0U)
-  {
-    Chassis_Stop();
-    Error_Handler();
-  }
+#endif
 
 #elif APP_PROFILE_VISION_DISTANCE_ALIGN
 
@@ -817,16 +808,8 @@ int main(void)
     ImuMs901m_Service();
     ConstantHold_Service();
     HAL_Delay(1U);
-#elif APP_PROFILE_CM_ROUTE_TEST
-    /* 纯路线只接收二维码结果，不发送模式帧或运行视觉对齐；路线状态机继续负责IMU建零、航向与超时停车。 */
-    ImuMs901m_Service();
-    Vision_Service();
-
-    if (Mission_Service() == MISSION_FAILED)
-    {
-      Chassis_Stop();
-      Error_Handler();
-    }
+#elif APP_PROFILE_CHASSIS_SINGLE_SEGMENT || APP_PROFILE_CM_ROUTE_TEST
+    ChassisApp_Service();
     HAL_Delay(1U);
 #elif APP_PROFILE_VISION_DISTANCE_ALIGN
     ImuMs901m_Service();

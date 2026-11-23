@@ -13,6 +13,7 @@ class CmRouteProfileContractTest(unittest.TestCase):
         """读取每项合同所依赖的当前源码。"""
         self.main_h = (PROJECT_ROOT / "Core/Inc/main.h").read_text(encoding="utf-8")
         self.main_c = (PROJECT_ROOT / "Core/Src/main.c").read_text(encoding="utf-8")
+        self.app_c = (PROJECT_ROOT / "Core/Src/chassis_app.c").read_text(encoding="utf-8")
         self.mission_h = (
             PROJECT_ROOT / "Core/Inc/mission.h"
         ).read_text(encoding="utf-8")
@@ -66,8 +67,8 @@ class CmRouteProfileContractTest(unittest.TestCase):
             )
         )
 
-    def test_exactly_one_profile_and_cm_route_is_selected(self) -> None:
-        """画像必须且只能选择一个；当前运行完整路线而不依赖视觉前置。"""
+    def test_exactly_one_profile_and_single_segment_is_selected(self) -> None:
+        """默认只编入单段调试档，完整任务由独立构建档启用。"""
         values = {
             name: int(value)
             for name, value in re.findall(
@@ -75,39 +76,30 @@ class CmRouteProfileContractTest(unittest.TestCase):
             )
         }
         self.assertEqual(sum(values.values()), 1, values)
-        self.assertEqual(values["APP_PROFILE_CM_ROUTE_TEST"], 1)
+        self.assertEqual(values["APP_PROFILE_CHASSIS_SINGLE_SEGMENT"], 1)
+        self.assertEqual(values["APP_PROFILE_CM_ROUTE_TEST"], 0)
         self.assertEqual(values["APP_PROFILE_VISION_DISTANCE_ALIGN"], 0)
         self.assertIn("APP_PROFILE_CM_ROUTE_TEST", self.main_h)
         self.assertIn("CHASSIS_USE_STEP_BACKEND", self.main_h)
 
     def test_cm_route_starts_mission_without_vision_gate(self) -> None:
-        """纯路线画像直接初始化并服务任务，K230对齐仅属于独立画像。"""
-        self.assertIn("APP_CM_ROUTE_TEST_MARKER 0x434D5231U", self.main_c)
-        self.assertIn('#include "mission.h"', self.main_c)
-        self.assertIn("Mission_Init()", self.main_c)
-        self.assertIn("Mission_Service() == MISSION_FAILED", self.main_c)
-        self.assertIn('#include "vision_controller.h"', self.main_c)
-        self.assertIn("VisionAlign_Init();", self.main_c)
-        self.assertIn("VisionAlign_Service();", self.main_c)
+        """底盘入口负责 IMU 调度和启动，任务档只被动接收视觉数据。"""
         runtime = self.main_c.split("int main(void)", 1)[1]
-        route_startup = runtime.split("#elif APP_PROFILE_CM_ROUTE_TEST", 1)[1].split(
-            "#elif APP_PROFILE_VISION_DISTANCE_ALIGN", 1
-        )[0]
-        self.assertIn("Mission_Init()", route_startup)
-        self.assertIn("Vision_Init();", route_startup)
-        self.assertNotIn("VisionAlign_", route_startup)
-        route_loop = self.main_c.split("#elif APP_PROFILE_CM_ROUTE_TEST\n    /* 纯路线", 1)[1].split(
-            "#elif APP_PROFILE_VISION_DISTANCE_ALIGN", 1
-        )[0]
-        self.assertIn("Mission_Service()", route_loop)
-        self.assertIn("Vision_Service();", route_loop)
-        self.assertIn("Vision_EnableReceiveOnly();", route_startup)
+        setup, loop = runtime.split("while (1)", 1)
+        self.assertIn("ChassisApp_Init()", setup)
+        self.assertIn("ChassisApp_Service();", loop)
+        self.assertNotIn("Mission_", runtime)
+        self.assertIn("Mission_Init();", self.app_c)
+        self.assertIn("Mission_Start();", self.app_c)
+        self.assertIn("Mission_Service() == MISSION_IN_PROGRESS", self.app_c)
+        self.assertIn("Vision_EnableReceiveOnly();", self.app_c)
+        self.assertIn("Vision_Service();", self.app_c)
+        self.assertNotIn("VisionAlign_", self.app_c)
         self.assertIn("void VisionLink_EnableReceiveOnly(void)", self.vision_link_c)
         self.assertIn("if (receive_only != 0U) return 0U;", self.vision_link_c)
         self.assertIn("if (receive_only == 0U && !link_diag.link_active", self.vision_link_c)
         self.assertNotIn("UART4", self.vision_link_c)
         self.assertNotIn("VisionLinkTelemetry_", self.vision_link_c)
-        self.assertNotIn("VisionAlign_", route_loop)
         self.assertNotIn("cm_route_test_plan", self.main_c)
         self.assertNotIn("CmRouteTest_", self.main_c)
         self.assertIn("MISSION_ACTION_MOVE", self.mission_c)
@@ -152,17 +144,10 @@ class CmRouteProfileContractTest(unittest.TestCase):
         self.assertNotIn("mission_started", runtime)
 
     def test_cm_route_profile_does_not_own_arm_output(self) -> None:
-        """完整路线画像不初始化机械臂或提交PCA输出，保持既有初始姿态。"""
-        runtime = self.main_c.split("int main(void)", 1)[1]
-        route_startup = runtime.split("#elif APP_PROFILE_CM_ROUTE_TEST", 1)[1].split(
-            "#elif APP_PROFILE_VISION_DISTANCE_ALIGN", 1
-        )[0]
-        route_loop = self.main_c.split("#elif APP_PROFILE_CM_ROUTE_TEST\n    /* 纯路线", 1)[1].split(
-            "#elif APP_PROFILE_VISION_DISTANCE_ALIGN", 1
-        )[0]
-        for branch in (route_startup, route_loop):
-            self.assertNotIn("ArmTune_", branch)
-            self.assertNotIn("Pca_", branch)
+        """两个底盘入口和任务状态机均不接管机械臂输出。"""
+        for source in (self.app_c, self.mission_c):
+            self.assertNotIn("ArmTune_", source)
+            self.assertNotIn("Pca_", source)
 
     def test_task_api_is_integer_only_and_keeps_runner_internal(self) -> None:
         """任务层只传整数X/Y/cm，门面再委托既有路线运行器。"""

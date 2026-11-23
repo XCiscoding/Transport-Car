@@ -8,8 +8,8 @@ STM32F407VETx。Git中的源码提交、ARM构建、烧录映像和实车结果�
 
 ```text
 任务编排层
-  main.c / mission.c / chassis_route_runner.c
-  选择运行档；按任务表推进路线段，完成或故障时统一停车
+  main.c / chassis_app.c / mission.c
+  选择运行档、等待启动、推进单段或整车任务
         ↓ ChassisRouteSegment（方向、cm、RPM、目标航向）
 
 路线与底盘控制层
@@ -47,15 +47,16 @@ STM32F407VETx。Git中的源码提交、ARM构建、烧录映像和实车结果�
 说明职责、关键参数、返回值或安全边界。状态机循环还要在每个阶段解释“本轮
 为什么做这件事”，不能只复述代码语法。
 
-## main.c 为什么只运行一条循环分支
+## 调试入口与整车任务入口
 
-`Core/Inc/main.h`中的`APP_PROFILE_*`是编译期开关，并有“只能启用一个”的
-编译检查。预处理器在构建时已经删除未选择的分支，所以`while (1)`不是在
-四种模式间动态切换，而是重复服务唯一被编入固件的状态机。
+在 `Core/Inc/main.h` 选择一个 `APP_PROFILE_*` 构建档。
 
-厘米路线画像已经把单段运行逻辑收敛到`chassis_route_runner.c`；`main.c`只负责
-初始化并每轮调用它。历史脉冲/HOLD测试仍保留在`main.c`，后续只有在它们重新
-成为活动目标时才做机械搬迁，避免为“看起来统一”改动已通过的回归入口。
+- **单段底盘调试（默认）**：`APP_PROFILE_CHASSIS_SINGLE_SEGMENT`。上电后保持停车，KEY0（旧配套板 PB10，低电平有效）稳定释放后，再按一次才提交一段。完成、拒绝或故障后保持停车，复位后才允许再次提交。单段速度和距离集中在 `chassis_config.h`。
+- **整车任务**：`APP_PROFILE_CM_ROUTE_TEST`。同样等待 KEY0。按下后由 `mission.c` 提交每一段，上一段完成才推进。当前任务表仍是旧车的七段参考路线。
+
+`main.c` 负责选择和调用入口，`chassis_app.c` 负责设备初始化、IMU 更新和启动条件。两个入口分别由单段调试或任务状态机调用同一套 `Chassis_MoveCm()` 和 `Chassis_Service()`。
+
+旧板 KEY0 映射、轮径和距离修正系数均待用新车实物核对。首次试动前先确认驱动轮方向和使能极性。
 
 厘米路线状态固定为：
 
@@ -68,11 +69,11 @@ BOOT_SAFE → STABILIZE → START_RAMP → RUN_ONCE → STOP_LATCHED
 
 常用参数集中在`Core/Inc/chassis_config.h`：
 
-- 当前轮径候选：70 mm；
+- 旧底盘轮径基线：70 mm；
 - X42S到车轮：1:1；
 - 电机细分：3200 STEP/rev，唯一常量在`motor_units.h`；
 - 理论初值：约145.51 STEP/cm；
-- 默认路线速度：50 RPM；
+- 默认调试命令：Y+、25 RPM、10 cm，任务段速度由任务表给出；
 - X、Y方向分别使用独立距离修正系数。
 
 理论换算只用于生成首版候选。麦轮在不同地面、载荷和方向上的滑移不同，
@@ -81,10 +82,10 @@ BOOT_SAFE → STABILIZE → START_RAMP → RUN_ONCE → STOP_LATCHED
 ## 当前方向证据边界
 
 `chassis_route.c` 接收四个有效方向，分别使用同轴的内部 X/Y 命令与步数投影。
-当前实物记录确认了 Y+ 对应内部 `vy > 0`，并完成 Y+ 的定距复验。X+ 校准值、
+旧车实物记录确认了 Y+ 对应内部 `vy > 0`，并完成 Y+ 的定距复验。X+ 校准值、
 其他方向与整条路线的实车表现仍待复验。
 
-当前厘米路线由 `Core/Src/mission.c` 的七段任务表驱动。归档保留工作区中的
+整车任务档的路线由 `Core/Src/mission.c` 的七段任务表驱动。归档保留工作区中的
 命令值，任务表与主机测试的参数一致只证明软件合同成立。里程依据是发出的
 STEP 脉冲，地面实际里程仍需独立测量。
 
