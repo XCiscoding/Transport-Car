@@ -67,8 +67,8 @@ class CmRouteProfileContractTest(unittest.TestCase):
             )
         )
 
-    def test_exactly_one_profile_and_single_segment_is_selected(self) -> None:
-        """默认只编入单段调试档，完整任务由独立构建档启用。"""
+    def test_exactly_one_profile_and_bench_route_is_selected(self) -> None:
+        """默认只编入短程路线试跑档。"""
         values = {
             name: int(value)
             for name, value in re.findall(
@@ -76,24 +76,25 @@ class CmRouteProfileContractTest(unittest.TestCase):
             )
         }
         self.assertEqual(sum(values.values()), 1, values)
-        self.assertEqual(values["APP_PROFILE_CHASSIS_SINGLE_SEGMENT"], 1)
-        self.assertEqual(values["APP_PROFILE_CM_ROUTE_TEST"], 0)
+        self.assertEqual(values["APP_PROFILE_CHASSIS_SINGLE_SEGMENT"], 0)
+        self.assertEqual(values["APP_PROFILE_CM_ROUTE_TEST"], 1)
         self.assertEqual(values["APP_PROFILE_VISION_DISTANCE_ALIGN"], 0)
         self.assertIn("APP_PROFILE_CM_ROUTE_TEST", self.main_h)
-        self.assertIn("CHASSIS_USE_STEP_BACKEND", self.main_h)
+        self.assertNotIn("CHASSIS_USE_STEP_BACKEND", self.main_h)
 
     def test_cm_route_starts_mission_without_vision_gate(self) -> None:
-        """底盘入口负责 IMU 调度和启动，任务档只被动接收视觉数据。"""
+        """纯底盘入口负责IMU、启动和任务推进，不初始化视觉。"""
         runtime = self.main_c.split("int main(void)", 1)[1]
         setup, loop = runtime.split("while (1)", 1)
         self.assertIn("ChassisApp_Init()", setup)
         self.assertIn("ChassisApp_Service();", loop)
         self.assertNotIn("Mission_", runtime)
-        self.assertIn("Mission_Init();", self.app_c)
+        self.assertIn("Mission_InitBenchRoute();", self.app_c)
+        self.assertNotIn("CHASSIS_START_KEY", self.app_c)
         self.assertIn("Mission_Start();", self.app_c)
         self.assertIn("Mission_Service() == MISSION_IN_PROGRESS", self.app_c)
-        self.assertIn("Vision_EnableReceiveOnly();", self.app_c)
-        self.assertIn("Vision_Service();", self.app_c)
+        self.assertNotIn("Vision_EnableReceiveOnly();", self.app_c)
+        self.assertNotIn("Vision_Service();", self.app_c)
         self.assertNotIn("VisionAlign_", self.app_c)
         self.assertIn("void VisionLink_EnableReceiveOnly(void)", self.vision_link_c)
         self.assertIn("if (receive_only != 0U) return 0U;", self.vision_link_c)
@@ -103,18 +104,8 @@ class CmRouteProfileContractTest(unittest.TestCase):
         self.assertNotIn("cm_route_test_plan", self.main_c)
         self.assertNotIn("CmRouteTest_", self.main_c)
         self.assertIn("MISSION_ACTION_MOVE", self.mission_c)
-        self.assertIn("0, 75, 70", self.mission_c)
-        self.assertIn("-60, 0, 73", self.mission_c)
-        self.assertIn("0, 90, 104", self.mission_c)
-        self.assertIn("-75, 0, 90", self.mission_c)
-        self.assertIn("0, 75, 105", self.mission_c)
-        self.assertIn("MISSION_NODE_PRE_BUMP_CHECK", self.mission_c)
-        self.assertIn("MISSION_NODE_POST_BUMP_CHECK", self.mission_c)
-        self.assertIn("MISSION_NODE_END_CHECK", self.mission_c)
         self.assertIn("MISSION_ACTION_TASK_STOP", self.mission_c)
-        plan = self.mission_c.split("mission_plan[] = {", 1)[1].split("};", 1)[0]
-        self.assertEqual(plan.count("MISSION_ACTION_MOVE"), 7)
-        self.assertEqual(plan.count("MISSION_ACTION_CHECKPOINT"), 3)
+        plan = self.mission_c.split("route_test_plan[] = {", 1)[1].split("};", 1)[0]
         self.assertNotIn("MISSION_ACTION_QR_WAIT", plan)
         self.assertNotIn("MISSION_ACTION_BALL_OBSERVE", plan)
         self.assertNotIn("MISSION_QR_WAIT_TIMEOUT_MS", self.mission_c)
@@ -188,7 +179,7 @@ class CmRouteProfileContractTest(unittest.TestCase):
 
     def test_active_heading_gain_changes_only_p(self) -> None:
         """路线回归已实测P基线，保持I/D与安全边界不变。"""
-        self.assertIn("#define CHASSIS_HEADING_KP             1.0f", self.heading_h)
+        self.assertIn("#define CHASSIS_HEADING_KP             1.2f", self.heading_h)
         self.assertIn("#define CHASSIS_HEADING_KI             0.0f", self.heading_h)
         self.assertIn("#define CHASSIS_HEADING_KD             0.0f", self.heading_h)
         self.assertIn("#define CHASSIS_HEADING_DEADBAND_DEG   0.55f", self.heading_h)
@@ -208,19 +199,8 @@ class CmRouteProfileContractTest(unittest.TestCase):
         self.assertIn("projection = CHASSIS_DISTANCE_PROJECTION_MIXER_Y", y_positive)
         self.assertIn("resolved->internal_vy_rpm = segment->speed_rpm", y_positive)
 
-    def test_runner_uses_a_uniform_start_ramp_without_recalibrating_distance(self) -> None:
-        """起步斜坡只缩放路线提交，不得改厘米标定、路线几何或电机事务语义。"""
-        self.assertIn("#define CHASSIS_ROUTE_START_RAMP_MS                 300U", self.chassis_config_h)
-        self.assertIn("#define CHASSIS_ROUTE_START_RAMP_INITIAL_RATIO     0.35f", self.chassis_config_h)
-        self.assertIn("ChassisRouteRunner_StartRampScale", self.runner_c)
-        self.assertIn("ChassisRouteRunner_Submit", self.runner_c)
-        self.assertIn("heading_w * speed_scale", self.runner_c)
-        self.assertIn("duration_ms += (float)CHASSIS_ROUTE_START_RAMP_MS", self.runner_c)
-        self.assertNotIn("CHASSIS_X_CAL", self.runner_c)
-        self.assertNotIn("CHASSIS_Y_CAL", self.runner_c)
-
     def test_active_axis_calibration_matches_the_frozen_y_and_x_candidate(self) -> None:
-        """Y+冻结标定保持不变，X标定只改为本轮实测推导值。"""
+        """保留旧X/Y系数候选，不代表100mm新轮组已完成标定。"""
         self.assertIn("#define CHASSIS_X_CAL                        0.922f", self.chassis_config_h)
         self.assertIn("#define CHASSIS_Y_CAL                        0.90f", self.chassis_config_h)
 

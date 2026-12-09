@@ -1,5 +1,6 @@
 #include "motor.h"
 #include "motor_board_config.h"
+#include <math.h>
 
 #define MOTOR_TIMER_TICK_HZ       1000000U
 #define MOTOR_MIN_PERIOD_TICKS    32U
@@ -13,6 +14,9 @@ typedef struct
   GPIO_TypeDef *enable_port;
   uint16_t enable_pin;
   uint8_t reverse_gpio_polarity;
+  GPIO_TypeDef *step_port;
+  uint16_t step_pin;
+  uint32_t step_af;
 } MotorChannel;
 
 static TIM_HandleTypeDef htim2;
@@ -24,14 +28,65 @@ static volatile uint32_t motor_step_count[MOTOR_ID_COUNT];
 static volatile int32_t motor_signed_step_count[MOTOR_ID_COUNT];
 static volatile int8_t motor_command_sign[MOTOR_ID_COUNT];
 static volatile uint32_t motor_step_limit[MOTOR_ID_COUNT];
+static uint8_t motor_running[MOTOR_ID_COUNT];
+volatile MotorOutputDiagnostics motor_output_diag[MOTOR_ID_COUNT];
 
 static MotorChannel motor_channels[MOTOR_ID_COUNT] =
 {
-  {&htim2, MOTOR1_DIR_PORT, MOTOR1_DIR_PIN, MOTOR1_EN_PORT, MOTOR1_EN_PIN, MOTOR1_REVERSE_GPIO_POLARITY},
-  {&htim3, MOTOR2_DIR_PORT, MOTOR2_DIR_PIN, MOTOR2_EN_PORT, MOTOR2_EN_PIN, MOTOR2_REVERSE_GPIO_POLARITY},
-  {&htim4, MOTOR3_DIR_PORT, MOTOR3_DIR_PIN, MOTOR3_EN_PORT, MOTOR3_EN_PIN, MOTOR3_REVERSE_GPIO_POLARITY},
-  {&htim5, MOTOR4_DIR_PORT, MOTOR4_DIR_PIN, MOTOR4_EN_PORT, MOTOR4_EN_PIN, MOTOR4_REVERSE_GPIO_POLARITY}
+  {&htim2, MOTOR1_DIR_PORT, MOTOR1_DIR_PIN, MOTOR1_EN_PORT, MOTOR1_EN_PIN, MOTOR1_REVERSE_GPIO_POLARITY, MOTOR1_STEP_PORT, MOTOR1_STEP_PIN, MOTOR1_STEP_AF},
+  {&htim3, MOTOR2_DIR_PORT, MOTOR2_DIR_PIN, MOTOR2_EN_PORT, MOTOR2_EN_PIN, MOTOR2_REVERSE_GPIO_POLARITY, MOTOR2_STEP_PORT, MOTOR2_STEP_PIN, MOTOR2_STEP_AF},
+  {&htim4, MOTOR3_DIR_PORT, MOTOR3_DIR_PIN, MOTOR3_EN_PORT, MOTOR3_EN_PIN, MOTOR3_REVERSE_GPIO_POLARITY, MOTOR3_STEP_PORT, MOTOR3_STEP_PIN, MOTOR3_STEP_AF},
+  {&htim5, MOTOR4_DIR_PORT, MOTOR4_DIR_PIN, MOTOR4_EN_PORT, MOTOR4_EN_PIN, MOTOR4_REVERSE_GPIO_POLARITY, MOTOR4_STEP_PORT, MOTOR4_STEP_PIN, MOTOR4_STEP_AF}
 };
+
+/** @brief 从单bit引脚掩码提取该引脚模式、复用或电平，避免整端口值难读。 */
+static uint32_t Motor_PinField(uint32_t value, uint16_t pin, uint32_t width)
+{
+  uint32_t bit = 0U;
+  while (((uint32_t)pin >> bit) != 1U) ++bit;
+  return (value >> ((width == 4U ? bit % 8U : bit) * width)) & ((1U << width) - 1U);
+}
+
+/** @brief 采样硬件寄存器和MCU管脚输入回读，不写外设。 */
+static MotorOutputSnapshot Motor_ReadOutput(uint32_t index)
+{
+  MotorChannel *c = &motor_channels[index];
+  TIM_TypeDef *t = c->timer->Instance;
+  MotorOutputSnapshot s = {t->CR1, t->CCER, t->CCMR1, t->PSC, t->ARR, t->CCR1,
+    Motor_PinField(c->step_port->MODER, c->step_pin, 2U),
+    Motor_PinField(c->step_port->AFR[c->step_pin >= GPIO_PIN_8 ? 1U : 0U], c->step_pin, 4U),
+    Motor_PinField(c->enable_port->MODER, c->enable_pin, 2U),
+    (c->enable_port->ODR & c->enable_pin) != 0U,
+    (c->enable_port->IDR & c->enable_pin) != 0U,
+    (c->step_port->IDR & c->step_pin) != 0U};
+  return s;
+}
+
+/** @brief 保存首次启动和首次异常，正常停车不能抹掉运行时证据。 */
+static void Motor_RecordOutput(uint32_t index, uint8_t started)
+{
+  MotorOutputSnapshot s = Motor_ReadOutput(index);
+  volatile MotorOutputDiagnostics *d = &motor_output_diag[index];
+  uint32_t fault = (!(s.cr1 & 1U) ? 1U : 0U) |
+    (!(s.ccer & 1U) ? 2U : 0U) | (((s.ccmr1 >> 4U) & 7U) != 6U ? 4U : 0U) |
+    (s.step_mode != 2U || s.step_af != motor_channels[index].step_af ? 8U : 0U) |
+    (s.enable_mode != 1U ? 16U : 0U) |
+    /* 首次EN快照保留原始IDR；后续主循环采样才判回读故障。 */
+    (!s.enable_odr || (!started && !s.enable_idr) ? 32U : 0U) |
+    (s.arr < MOTOR_MIN_PERIOD_TICKS - 1U || s.ccr1 == 0U || s.ccr1 > s.arr ? 64U : 0U);
+  if (started && d->start_count++ == 0U) d->first_start = s;
+  d->sample_count++;
+  if (s.step_idr) d->step_high_samples++; else d->step_low_samples++;
+  if (fault && !d->fault_bits) d->first_fault = s;
+  d->fault_bits |= fault;
+}
+
+/** @brief 主循环有限采样；见过高低仅证明采样时管脚不同，不认证脉宽或频率。 */
+void Motor_ServiceDiagnostics(void)
+{
+  for (uint32_t index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
+    if (motor_running[index]) Motor_RecordOutput(index, 0U);
+}
 
 /**
  * @brief 判断电机标识是否可用于内部数组访问。
@@ -222,6 +277,7 @@ static HAL_StatusTypeDef Motor_StartPrepared(uint32_t index, uint32_t period_tic
     Motor_SetEnable(index, 0U);
     return HAL_ERROR;
   }
+  motor_running[index] = 1U;
   return HAL_OK;
 }
 
@@ -235,6 +291,7 @@ static void Motor_EnablePrepared(uint32_t index, uint32_t period_ticks)
   if (period_ticks != 0U)
   {
     Motor_SetEnable(index, 1U);
+    Motor_RecordOutput(index, 1U);
   }
 }
 
@@ -246,7 +303,31 @@ static void Motor_EnablePrepared(uint32_t index, uint32_t period_ticks)
  */
 static HAL_StatusTypeDef Motor_ApplyRpm(uint32_t index, float rpm)
 {
-  uint32_t period_ticks = Motor_RpmToPeriodTicks(rpm);
+  uint32_t period_ticks;
+  int8_t sign;
+
+  if (!isfinite(rpm)) {
+    Motor_Stop((MotorId)index);
+    return HAL_ERROR;
+  }
+  period_ticks = Motor_RpmToPeriodTicks(rpm);
+  sign = (rpm < 0.0f) ? -1 : 1;
+  if (period_ticks == 0U) {
+    Motor_Stop((MotorId)index);
+    return HAL_OK;
+  }
+  if (motor_running[index] != 0U) {
+    if (motor_command_sign[index] != sign) {
+      /* 运行中禁止带速改DIR；调用方必须先提交零速，再请求反向。 */
+      Motor_Stop((MotorId)index);
+      return HAL_ERROR;
+    }
+    /* ARR/CCR都使用预装载，在后续自然更新事件生效。这里不清CNT、不发UG、
+     * 不翻转EN，避免每次调速都切断四轮输出。 */
+    __HAL_TIM_SET_AUTORELOAD(motor_channels[index].timer, period_ticks - 1U);
+    __HAL_TIM_SET_COMPARE(motor_channels[index].timer, TIM_CHANNEL_1, period_ticks / 2U);
+    return HAL_OK;
+  }
 
   if (Motor_PrepareStep(index, period_ticks, (rpm < 0.0f) ? 1U : 0U) != HAL_OK)
   {
@@ -327,6 +408,7 @@ HAL_StatusTypeDef Motor_Init(void)
 
   for (uint32_t index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
   {
+    motor_output_diag[index] = (MotorOutputDiagnostics){0};
     Motor_ResetStepCount((MotorId)index);
     Motor_SetStepLimit((MotorId)index, 0U);
   }
@@ -359,35 +441,43 @@ HAL_StatusTypeDef Motor_SetFourRpm(float motor1_rpm,
                                    float motor4_rpm)
 {
   const float rpm[MOTOR_ID_COUNT] = {motor1_rpm, motor2_rpm, motor3_rpm, motor4_rpm};
-  uint32_t period_ticks[MOTOR_ID_COUNT];
+  uint32_t ticks[MOTOR_ID_COUNT];
+  uint8_t start_new[MOTOR_ID_COUNT] = {0U};
   uint32_t index;
 
-  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
-  {
-    period_ticks[index] = Motor_RpmToPeriodTicks(rpm[index]);
+  /* 先校验整个批次；坏参数或带速反转不能留下半批次运动。 */
+  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index) {
+    if (!isfinite(rpm[index]) ||
+        (motor_running[index] && fabsf(rpm[index]) >= 0.001f &&
+         motor_command_sign[index] != ((rpm[index] < 0.0f) ? -1 : 1))) {
+      Motor_StopAll();
+      return HAL_ERROR;
+    }
+    ticks[index] = Motor_RpmToPeriodTicks(rpm[index]);
   }
-
-  Motor_StopAll();
-  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
-  {
-    if (Motor_PrepareStep(index, period_ticks[index], (rpm[index] < 0.0f) ? 1U : 0U) != HAL_OK)
-    {
+  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index) {
+    if (ticks[index] == 0U) {
+      if (motor_running[index]) Motor_Stop((MotorId)index);
+    } else if (motor_running[index]) {
+      __HAL_TIM_SET_AUTORELOAD(motor_channels[index].timer, ticks[index] - 1U);
+      __HAL_TIM_SET_COMPARE(motor_channels[index].timer, TIM_CHANNEL_1, ticks[index] / 2U);
+    } else {
+      start_new[index] = 1U;
+      if (Motor_PrepareStep(index, ticks[index], (rpm[index] < 0.0f) ? 1U : 0U) != HAL_OK) {
+        Motor_StopAll();
+        return HAL_ERROR;
+      }
+    }
+  }
+  /* 只有新启动通道走“准备→PWM→使能”；连续通道不参与重启事务。 */
+  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index) {
+    if (start_new[index] && Motor_StartPrepared(index, ticks[index]) != HAL_OK) {
       Motor_StopAll();
       return HAL_ERROR;
     }
   }
   for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
-  {
-    if (Motor_StartPrepared(index, period_ticks[index]) != HAL_OK)
-    {
-      Motor_StopAll();
-      return HAL_ERROR;
-    }
-  }
-  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
-  {
-    Motor_EnablePrepared(index, period_ticks[index]);
-  }
+    if (start_new[index]) Motor_EnablePrepared(index, ticks[index]);
   return HAL_OK;
 }
 
@@ -405,6 +495,7 @@ void Motor_Stop(MotorId motor)
     (void)HAL_TIM_PWM_Stop(motor_channels[index].timer, TIM_CHANNEL_1);
     Motor_SetEnable(index, 0U);
     motor_command_sign[index] = 0;
+    motor_running[index] = 0U;
   }
 }
 
@@ -505,6 +596,18 @@ int32_t Motor_GetSignedStepCount(MotorId motor)
   return count;
 }
 
+/** @brief 在同一短临界区读取四轮STEP快照，避免投影混用不同时刻的计数。 */
+void Motor_GetSignedStepSnapshot(int32_t steps[MOTOR_ID_COUNT])
+{
+  uint32_t index, saved_primask;
+  if (steps == 0) return;
+  saved_primask = __get_PRIMASK();
+  __disable_irq();
+  for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index)
+    steps[index] = motor_signed_step_count[index];
+  if (saved_primask == 0U) __enable_irq();
+}
+
 /**
  * @brief 处理一路定时器更新中断，累计STEP并执行该路独立脉冲上限停车。
  * @param index 内部电机数组下标，由固定IRQ入口提供。
@@ -517,15 +620,16 @@ static void Motor_HandleUpdate(uint32_t index)
       (__HAL_TIM_GET_IT_SOURCE(timer, TIM_IT_UPDATE) != RESET))
   {
     __HAL_TIM_CLEAR_IT(timer, TIM_IT_UPDATE);
+    motor_output_diag[index].update_count++;
     motor_step_count[index]++;
     motor_signed_step_count[index] += motor_command_sign[index];
 
     if ((motor_step_limit[index] != 0U) &&
         (motor_step_count[index] >= motor_step_limit[index]))
     {
-      __HAL_TIM_DISABLE_IT(timer, TIM_IT_UPDATE);
-      __HAL_TIM_DISABLE(timer);
-      Motor_SetEnable(index, 0U);
+      /* HAL's timer-disable macro leaves CEN set while CC1E is enabled.
+       * Use the normal stop path to close PWM and restore channel state too. */
+      Motor_Stop((MotorId)index);
     }
   }
 }

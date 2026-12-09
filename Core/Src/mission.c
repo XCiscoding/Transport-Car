@@ -5,76 +5,39 @@
 
 typedef enum {
     MISSION_ACTION_MOVE = 0U,
-    MISSION_ACTION_ALIGN_HOLD_START_YAW,
-    MISSION_ACTION_CHECKPOINT,
     MISSION_ACTION_TASK_STOP
 } MissionAction;
 
-typedef enum {
-    MISSION_NODE_NONE = 0U,
-    MISSION_NODE_PRE_BUMP_CHECK,
-    MISSION_NODE_POST_BUMP_CHECK,
-    MISSION_NODE_END_CHECK
-} MissionNode;
-
 typedef struct {
     uint8_t action;
-    uint8_t node_id;
     int16_t x_rpm;
     int16_t y_rpm;
     uint16_t distance_cm;
 } MissionStep;
 
-/* 第一阶段预验已由用户接受；本表是唯一活动的完整地图路线。
- * Y+首段完成后直接进入X-；不停车等待二维码，不接视觉或纠偏。 */
-static const MissionStep mission_plan[] = {
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, 0, 75, 70 },
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, -60, 0, 73 },
-    { MISSION_ACTION_CHECKPOINT, MISSION_NODE_PRE_BUMP_CHECK, 0, 0, 0 },
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, 0, 90, 104 },
-    { MISSION_ACTION_CHECKPOINT, MISSION_NODE_POST_BUMP_CHECK, 0, 0, 0 },
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, -75, 0, 90 },
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, 0, 75, 105 },
-    { MISSION_ACTION_CHECKPOINT, MISSION_NODE_END_CHECK, 0, 0, 0 },
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, 75, 0, 300 },
-    { MISSION_ACTION_MOVE, MISSION_NODE_NONE, 0, -75, 260 },
-    { MISSION_ACTION_TASK_STOP, MISSION_NODE_NONE, 0, 0, 0 }
+/* 横移偏差复测：复位后仅以25RPM执行X+20cm，沿用首次Yaw和原停车逻辑。 */
+static const MissionStep route_test_plan[] = {
+    { .action = MISSION_ACTION_MOVE, .x_rpm = 25, .y_rpm = 0,  .distance_cm = 20 },
+    { .action = MISSION_ACTION_TASK_STOP }
 };
 
-#define MISSION_PLAN_COUNT ((uint32_t)(sizeof(mission_plan) / sizeof(mission_plan[0])))
+#define MISSION_STEP_COUNT(plan) ((uint32_t)(sizeof(plan) / sizeof((plan)[0])))
 
 static uint32_t mission_index;
 static MissionStatus mission_status = MISSION_IDLE;
-static uint8_t mission_current_node;
 
 /**
- * @brief 启动数据表中的下一个实际MOVE，或消费不产生执行器动作的任务节点。
+ * @brief 启动当前试跑表中的MOVE，或执行表末的停车动作。
  * @return 1表示当前步骤被接受；0表示数据无效或厘米运动入口拒绝。
  */
 static uint8_t Mission_StartCurrent(void)
 {
     const MissionStep *step;
 
-    while (mission_index < MISSION_PLAN_COUNT) {
-        step = &mission_plan[mission_index];
+    while (mission_index < MISSION_STEP_COUNT(route_test_plan)) {
+        step = &route_test_plan[mission_index];
         if (step->action == MISSION_ACTION_MOVE) {
             return Chassis_MoveCm(step->x_rpm, step->y_rpm, step->distance_cm);
-        }
-        if (step->action == MISSION_ACTION_ALIGN_HOLD_START_YAW) {
-            /* 下一MOVE由运行器在全停后锁定当前Yaw，不申请主动转向。 */
-            mission_index++;
-            continue;
-        }
-        if (step->action == MISSION_ACTION_CHECKPOINT) {
-            /* 仅保留任务数据边界；视觉接入前绝不申请纠偏或其它执行器。 */
-            if (step->node_id != MISSION_NODE_PRE_BUMP_CHECK &&
-                step->node_id != MISSION_NODE_POST_BUMP_CHECK &&
-                step->node_id != MISSION_NODE_END_CHECK) {
-                return 0U;
-            }
-            mission_current_node = step->node_id;
-            mission_index++;
-            continue;
         }
         if (step->action == MISSION_ACTION_TASK_STOP) {
             Chassis_Stop();
@@ -87,13 +50,10 @@ static uint8_t Mission_StartCurrent(void)
     return 0U;
 }
 
-/**
- * @brief 清空路线进度并进入待命，保留底盘控制权给应用入口。
- */
-void Mission_Init(void)
+/** @brief 清空当前试跑表进度并进入待命，不提交任何运动。 */
+void Mission_InitBenchRoute(void)
 {
     mission_index = 0U;
-    mission_current_node = MISSION_NODE_NONE;
     mission_status = MISSION_IDLE;
 }
 

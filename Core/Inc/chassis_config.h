@@ -6,8 +6,8 @@
  * CAL是calibration（校准）的缩写；1.0表示不修正。每轮调试只修改一种
  * 参数：轮径/传动结构、X或Y距离校准、路线速度上限。
  */
-/* 以下标定沿用旧底盘基线，换轮后按新车实测更新。 */
-#define CHASSIS_WHEEL_DIAMETER_MM          70.0f
+/* 100 mm轮组；X/Y系数仍为旧车候选，首轮固定并记录，待本车重复测量后分别修正。 */
+#define CHASSIS_WHEEL_DIAMETER_MM          100.0f
 #define CHASSIS_MOTOR_TO_WHEEL_RATIO        1.0f
 #define CHASSIS_X_CAL                        0.922f
 #define CHASSIS_Y_CAL                        0.90f
@@ -22,9 +22,14 @@
 #define CHASSIS_ROUTE_STABILIZE_MS               3000U
 #define CHASSIS_ROUTE_START_TIMEOUT_MS            5000U
 #define CHASSIS_ROUTE_RUN_TIMEOUT_MARGIN_MS       2000U
-/* Every X/Y route segment starts from this fraction and reaches its requested
- * speed smoothly.  This is route orchestration, not a motor-layer ramp. */
-#define CHASSIS_ROUTE_START_RAMP_MS                 300U
-#define CHASSIS_ROUTE_START_RAMP_INITIAL_RATIO     0.35f
+/* 运动过程只由路线运行器拥有；电机层不理解距离、加速度或PID。
+ * 加减速度单位RPM/s，速度为车轮等效RPM。末段低速用于跨过STEP量化间隙，
+ * 达到目标后继续以同一减速度收至零；实际微小越程留在progress_cm中。 */
+#define CHASSIS_ROUTE_ACCEL_RPM_PER_S             40.0f
+#define CHASSIS_ROUTE_DECEL_RPM_PER_S             40.0f
+#define CHASSIS_ROUTE_FINISH_SPEED_RPM             1.0f
+#define CHASSIS_ROUTE_COMMAND_PERIOD_MS             10U
+#define CHASSIS_ROUTE_OUTPUT_SETTLE_MS              200U
+/* 两段之间的启动稳定窗口沿用3000 ms；仅说明程序等待，不认证实车停稳。 */
 
 #endif /* CHASSIS_CONFIG_H */

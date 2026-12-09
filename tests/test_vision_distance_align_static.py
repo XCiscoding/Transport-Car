@@ -10,7 +10,7 @@ MAIN_H = (ROOT / "Core" / "Inc" / "main.h").read_text(encoding="utf-8")
 class VisionDistanceAlignContract(unittest.TestCase):
     def test_profile_is_explicit_and_uses_step_backend(self):
         self.assertRegex(MAIN_H, r"#define\s+APP_PROFILE_VISION_DISTANCE_ALIGN\s+0U")
-        self.assertIn("APP_PROFILE_VISION_DISTANCE_ALIGN)", MAIN_H)
+        self.assertNotIn("CHASSIS_USE_STEP_BACKEND", MAIN_H)
 
     def test_fixed9_dx_mapping_becomes_bounded_distance(self):
         self.assertIn("VISION_ALIGN_DX_TO_X_MM             0.29411765f", MAIN_C)

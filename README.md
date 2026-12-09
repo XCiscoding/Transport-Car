@@ -1,105 +1,100 @@
-# PBRoBot F407 固件
+# Transport-Car｜底盘调试基线
 
-本目录是当前唯一活动固件工程。工程使用 STM32CubeIDE，目标芯片为
-STM32F407VETx。Git中的源码提交、ARM构建、烧录映像和实车结果是四层不同
-证据，不能互相替代。
+STM32F407VETx 固件工程，CubeIDE 工程名为 **Transfer Car**。当前版本用于底盘单段调试；整车任务、视觉和机械臂联动尚未验收。
 
-## 从任务到电机的调用层次
+**默认行为：上电或每次复位后，等待 IMU 稳定，再自动执行一次 X+20 cm、25 RPM。完成或失败后保持停止，不循环。** 初次接实物前必须确认轮向、供电、接线和试跑空间。构建成功不代表距离、方向或物理停稳通过。
 
-```text
-任务编排层
-  main.c / chassis_app.c / mission.c
-  选择运行档、等待启动、推进单段或整车任务
-        ↓ ChassisRouteSegment（方向、cm、RPM、目标航向）
+## 1. 获取与构建
 
-路线与底盘控制层
-  chassis_route.c / chassis_distance.c / chassis_heading.c
-  解析物理方向、换算/投影距离、产生航向修正
-        ↓ 内部 vx / vy / heading_w
+团队当前底盘分支为 `chassis`；`main` 暂为导航首页。发布审核通过后，以下命令获取底盘基线：
 
-麦轮混控层
-  chassis.c
-  把车体平移和旋转命令换成 M1—M4 四路有符号 RPM
-        ↓ ChassisDirectWheelRpm
-
-电机执行层
-  motor.c
-  把 RPM 换成 STEP 周期，管理DIR/EN、脉冲计数和安全停车
-        ↓ TIM / GPIO
-
-板级硬件配置层
-  motor_board_config.h / STM32 HAL
-  保存引脚、定时器、GPIO极性和中断入口
+```sh
+git clone --branch chassis --single-branch https://github.com/XCiscoding/Transport-Car.git
 ```
 
-上层只描述任务意图，下层只保证执行。`motor.c`不知道路线、厘米、视觉或
-任务编号；路线层不知道GPIO和定时器寄存器。
+本版验证环境为 **Windows + STM32CubeIDE 1.19.0**。构建依赖 IDE 自带 ARM GCC、Make 和 BusyBox；工程使用 Windows cmd 规则，尚未验证 Linux/macOS。构建不需要连接开发板。
 
-常见命名只保留三个核心词：
+工程目录与 CubeIDE 工作区请使用纯英文路径，例如 `E:/STM32/Transport-Car`。本轮中文路径下实际编译后在链接阶段失败，ARM 链接器未正确识别中文链接脚本路径；不能把中文路径支持当作已验证能力。
 
-- `Chassis`：底盘/车体层；C语言没有命名空间，因此保留模块前缀防止重名；
-- `Step`：驱动器收到的一步计数，也是距离统计的基础单位；
-- `CAL`：`calibration`，距离校准倍率，`1.0`表示不修正。
+1. 打开 CubeIDE，选择 File → Import → General → Existing Projects into Workspace。
+2. 选择克隆目录，导入 `Transfer Car`。不要导入历史名称 `PBRoBot`。
+3. 选择 Debug，执行 Project → Clean，再 Build Project。Release 配置可按同样方式构建。
+4. 产物为 `Debug/Transfer Car.elf` 或 `Release/Transfer Car.elf`，同目录有 MAP。构建产物不提交到 Git。
 
-## 注释约定
+`.settings/org.eclipse.cdt.core.prefs` 保留两配置移除继承 SHELL 的构建设置；`makefile.init`、`makefile.targets` 和 `makefile.defs` 均为构建输入，不要遗漏。使用独立 CubeIDE 工作区，避免重复导入同名工程。
 
-所有新增或修改的函数（包括`static`辅助函数和测试函数）都必须有函数级注释，
-说明职责、关键参数、返回值或安全边界。状态机循环还要在每个阶段解释“本轮
-为什么做这件事”，不能只复述代码语法。
+当前 `.ioc` 不完整描述代码中的手写外设初始化，请勿直接点击 Generate Code 覆盖本工程；本基线按现有 C/H 与工程配置构建。
 
-## 调试入口与整车任务入口
-
-在 `Core/Inc/main.h` 选择一个 `APP_PROFILE_*` 构建档。
-
-- **单段底盘调试（默认）**：`APP_PROFILE_CHASSIS_SINGLE_SEGMENT`。上电后保持停车，KEY0（旧配套板 PB10，低电平有效）稳定释放后，再按一次才提交一段。完成、拒绝或故障后保持停车，复位后才允许再次提交。单段速度和距离集中在 `chassis_config.h`。
-- **整车任务**：`APP_PROFILE_CM_ROUTE_TEST`。同样等待 KEY0。按下后由 `mission.c` 提交每一段，上一段完成才推进。当前任务表仍是旧车的七段参考路线。
-
-`main.c` 负责选择和调用入口，`chassis_app.c` 负责设备初始化、IMU 更新和启动条件。两个入口分别由单段调试或任务状态机调用同一套 `Chassis_MoveCm()` 和 `Chassis_Service()`。
-
-旧板 KEY0 映射、轮径和距离修正系数均待用新车实物核对。首次试动前先确认驱动轮方向和使能极性。
-
-厘米路线状态固定为：
+## 2. 代码结构与运行
 
 ```text
-BOOT_SAFE → STABILIZE → START_RAMP → RUN_ONCE → STOP_LATCHED
-    全停       等IMU建零      起步斜坡      距离/航向控制     全停且不自动重启
+main.c                    硬件初始化、运行档选择、主循环
+  → chassis_app.c         初始化底盘/IMU、申请一次运行、终态锁停
+  → mission.c             路线表、步骤推进、任务完成与失败
+  → chassis_move.c        校验单轴厘米指令，创建路线段
+  → chassis_route_runner.c 等待稳定、加减速、进度、超时与停车
+  → chassis.c             车体运动及航向修正 → 四轮 RPM
+  → motor.c               四路 STEP/DIR/EN 输出与安全停止
+
+chassis_route.c           方向与路线参数解析
+chassis_distance.c        厘米/STEP 换算、四轮脉冲里程投影
+chassis_heading.c         航向保持、纠偏与健康检查
+imu_ms901m.c / parser     IMU 接收与解析
+pid_position.c            PID 计算
 ```
 
-## 厘米距离参数
+以上实现位于 `Core/Src/`，接口与配置位于 `Core/Inc/`。`Drivers/` 为 HAL/CMSIS，`Core/Startup/` 为芯片启动代码。视觉 `vision*` 和机械臂 `arm*` 作为独立运行档保留，当前默认路线不启用；视觉未跑通，不能当作已验证能力。
 
-常用参数集中在`Core/Inc/chassis_config.h`：
+初始化成功后由固件自动申请一次任务。路线运行器等待至少 3 秒并确认 IMU 就绪；5 秒仍未就绪则失败锁停。正常行进按剩余脉冲提前减速，收至零速并软件静置 200 ms 后完成；超时、航向异常或输出失败进入保护停止。软件静置不证明实车停稳。距离来自输出 STEP 估计，尚非编码器/地面位置反馈。
 
-- 旧底盘轮径基线：70 mm；
-- X42S到车轮：1:1；
-- 电机细分：3200 STEP/rev，唯一常量在`motor_units.h`；
-- 理论初值：约145.51 STEP/cm；
-- 默认调试命令：Y+、25 RPM、10 cm，任务段速度由任务表给出；
-- X、Y方向分别使用独立距离修正系数。
+## 3. 修改与分工入口
 
-理论换算只用于生成首版候选。麦轮在不同地面、载荷和方向上的滑移不同，
-最终必须分别测量并修正X/Y系数。
+| 目的 | 入口 |
+| --- | --- |
+| 默认路线方向、距离、速度 | `Core/Src/mission.c` 的 `route_test_plan[]` |
+| 运行档选择 | `Core/Inc/main.h` 的 `APP_PROFILE_*`，必须只有一个为 1 |
+| 轮径、X/Y 距离系数、加减速与时序 | `Core/Inc/chassis_config.h` |
+| 航向控制参数 | `Core/Inc/chassis_heading.h` |
+| 电机引脚、极性与定时器 | `Core/Inc/motor_board_config.h` |
+| 电机细分单位 | `Core/Inc/motor_units.h` |
 
-## 当前方向证据边界
+当前轮径为 100 mm；X_CAL=0.922、Y_CAL=0.90 为旧车候选，需本车分别复测。独立单段档的 Y+10 cm 参数不控制当前默认路线；默认路线以 mission.c 为准。路线末条保留 TASK_STOP。
 
-`chassis_route.c` 接收四个有效方向，分别使用同轴的内部 X/Y 命令与步数投影。
-旧车实物记录确认了 Y+ 对应内部 `vy > 0`，并完成 Y+ 的定距复验。X+ 校准值、
-其他方向与整条路线的实车表现仍待复验。
+队友从 `chassis` 基线建立自己的模块分支，提交时说明输入/输出、改动文件及验证结果；修改共享接口、引脚或运行档时先对齐。模块通过与整车联调通过分别记录。
 
-整车任务档的路线由 `Core/Src/mission.c` 的七段任务表驱动。归档保留工作区中的
-命令值，任务表与主机测试的参数一致只证明软件合同成立。里程依据是发出的
-STEP 脉冲，地面实际里程仍需独立测量。
+## 4. 离线测试
 
-独立视觉距离对齐档中，移动时丢帧会停车，上一段路线运行器仍保留活动状态。
-下一次申请移动可能被拒绝，该档的丢帧后重新启动尚未验证。
+测试不会打开串口、连接调试器或驱动电机。需要 Python 3（本次验证 3.10）、可在 PATH 执行的主机 GCC，以及带 Tcl 的 tkinter。主机 GCC 与 IDE 的 ARM GCC 是两套编译器。
 
-## 验证入口
-
-离线C行为合同：
+完整测试还使用本机 CubeIDE 的 Make/ARM 工具，以及本轮生成的 Debug ELF，所以**先构建 Debug，再运行完整测试**：
 
 ```powershell
-python -m unittest discover -s tests -p "test_*.py" -v
+python -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-测试会在系统临时目录用本机GCC编译纯换算模块，不打开串口、不连接调试器，
-也不会产生电机动作。STM32全量构建仍应使用CubeIDE的Debug配置，并单独记录
-0 error/0 warning、ELF/MAP身份以及是否真正进入运行调用链。
+当前 `test_build_entry.py` 通过 `tools/program_wireless_dap_route.py` 的 PLUGINS 定位本机 CubeIDE，路径尚为本机专用。换机器可先运行不依赖该路径的主要行为合同：
+
+```powershell
+python -B -X utf8 -m unittest discover -s tests -p "test_chassis*.py" -v
+python -B -X utf8 -m unittest discover -s tests -p "test_mission.py" -v
+python -B -X utf8 -m unittest discover -s tests -p "test_motor*.py" -v
+python -B -X utf8 -m unittest discover -s tests -p "test_reset_route.py" -v
+```
+
+测试覆盖真实 app+mission 的冷启动、完成不循环、再次初始化和失败锁停，以及运行器、电机组合、低速脉冲连续性和下载脚本不重复发启动。离线通过不代表其他运行档已逐档构建或实车验收。
+
+## 5. 下载与诊断工具的边界
+
+`Transfer Car F407 Wireless DAP - Program and Run.launch` 已使用项目相对路径和 PATH 中的 Python；它不再固定指向原作者的 D 盘工程。**它仍不是通用烧录入口**：两个 Python 工具中 OpenOCD 插件位置、适配器序列号及传输参数为原调试台配置，换机器必须先按自己的 IDE/探针核对，勿直接点击。
+
+该启动项没有自动构建链；先手动构建 Debug。工具会拒绝比源码/构建输入旧的 ELF。下载工具正常运行会烧录、校验并让固件执行一次；`--program-only` 会下载并保持 CPU halt，后续复位或 resume 仍会自动执行路线。工具本轮仅作离线测试，未连接或操作设备。
+
+`tools/read_chassis_outputs.py` 用于当前诊断固件的只读回查；硬件参数同样需核对。它不会主动复位或发起路线，但数字回读不能替代实际波形、接线和电机响应证据。
+
+## 6. 本版范围
+
+旧地图/检查点占位和旧 USART3 电机链已退役；当前保留 STEP/DIR 后端、航向控制和故障保护。App/Mission 整合、目录迁移及机械臂/视觉进一步删除不在本版范围。
+
+本仓库当前没有通用运行时上位机调控接口，地图模拟不等于真实控制。现有协议格式与后续整车接口尚未冻结。第三方依赖保留其原许可证；本版不替项目新增开源许可。
+
+源码、离线测试、构建、下载与实车效果分别验收。发布说明中的实测空缺继续保留，不能因本基线可构建就标整车完成。

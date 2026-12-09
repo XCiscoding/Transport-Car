@@ -11,10 +11,8 @@ typedef enum {
     MISSION_IDLE
 } MissionStatus;
 
-/**
- * @brief 在底盘已停车的启动阶段初始化任务状态，不提交任何动作。
- */
-void Mission_Init(void);
+/** @brief 选择短程试跑表并进入待命。 */
+void Mission_InitBenchRoute(void);
 
 /**
  * @brief 在收到明确启动请求后提交任务的第一步。

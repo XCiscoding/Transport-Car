@@ -1,12 +1,5 @@
 #include "chassis.h"
-#include "main.h"
-#include "chassis_motor_map.h"
-#if CHASSIS_USE_STEP_BACKEND
 #include "motor.h"
-#else
-#include "step_motor.h"
-#endif
-#include "chassis_heading.h"
 #include <math.h>
 
 /**
@@ -68,11 +61,7 @@ uint8_t Chassis_ComputeDirectWheelRpm(float route_vx, float route_vy,
  */
 void Chassis_Stop(void)
 {
-#if CHASSIS_USE_STEP_BACKEND
     Motor_StopAll();
-#else
-    StepMotor_ClearTargets();
-#endif
 }
 
 /**
@@ -93,7 +82,6 @@ void Chassis_Init(void)
 uint8_t Chassis_ApplyCommand(float route_vx, float route_vy,
                              float vision_delta_vx, float heading_w)
 {
-#if CHASSIS_USE_STEP_BACKEND
     ChassisDirectWheelRpm wheel_rpm;
 
     if (!Chassis_ComputeDirectWheelRpm(route_vx, route_vy,
@@ -110,10 +98,7 @@ uint8_t Chassis_ApplyCommand(float route_vx, float route_vy,
         return 0U;
     }
     return 1U;
-#else
-    return Chassis_InverseMotionControl(route_vx + vision_delta_vx,
-                                        route_vy, heading_w);
-#endif
+
 }
 
 /**
@@ -128,71 +113,3 @@ uint8_t Chassis_MoveConstant(float vx, float vy, float heading_w)
     return Chassis_ApplyCommand(vx, vy, 0.0f, heading_w);
 }
 
-/**
- * @brief Preserve the historical inverse-motion entry while selecting the configured backend.
- */
-uint8_t Chassis_InverseMotionControl(float v_x, float v_y, float w)
-{
-#if CHASSIS_USE_STEP_BACKEND
-    return Chassis_ApplyCommand(v_x, v_y, 0.0f, w);
-#else
-    const float SignX = CHASSIS_WHEEL_PATTERN_X ? -1.0f : 1.0f;
-    const float reference_vx = CHASSIS_X_INPUT_POLARITY * v_x;
-    const float values[4] = {
-        roundf(SignX * reference_vx + v_y - SignX * w), /* left front */
-        roundf(SignX * reference_vx - v_y - SignX * w), /* right front */
-        roundf(-SignX * reference_vx + v_y - SignX * w), /* left rear */
-        roundf(-SignX * reference_vx - v_y - SignX * w) /* right rear */
-    };
-    const uint8_t ids[4] = {
-        CHASSIS_MOTOR_LEFT_FRONT_ID, CHASSIS_MOTOR_RIGHT_FRONT_ID,
-        CHASSIS_MOTOR_LEFT_REAR_ID, CHASSIS_MOTOR_RIGHT_REAR_ID
-    };
-    uint8_t i;
-    for (i = 0U; i < 4U; i++) {
-        if (!isfinite(values[i]) || values[i] < -3000.0f || values[i] > 3000.0f) {
-            StepMotor_ClearTargets();
-            return 0U;
-        }
-    }
-    for (i = 0U; i < 4U; i++)
-        if (!StepMotor_SetTargetSpeed(ids[i], (int32_t)values[i])) return 0U;
-    return 1U;
-#endif
-}
-/**
- * @brief Rotate a route-frame command into the body frame and apply yaw HOLD.
- *
- * This legacy-compatible helper is not used by the constant-speed proof
- * profile, which computes heading once and calls Chassis_MoveConstant().
- */
-uint8_t Chassis_SetSpeed(float vx, float vy, float theta)
-{
-    float w, vx_body, vy_body, sine, cosine;
-    if (!isfinite(vx) || !isfinite(vy) || !isfinite(theta) ||
-        !ChassisHeading_Compute(&w)) {
-        Chassis_Stop(); return 0U;
-    }
-    theta *= 0.01745329252f;
-    cosine = cosf(theta);
-    sine = sinf(theta);
-    vx_body = vx * cosine + vy * sine;
-    vy_body = -vx * sine + vy * cosine;
-    return Chassis_InverseMotionControl(vx_body, vy_body, w);
-}
-/**
- * @brief Convert one basic motion enum into a fixed body-frame command.
- */
-uint8_t Chassis_PrepareMotion(ChassisMotion motion, uint16_t speed_rpm)
-{
-    const float speed = (float)speed_rpm;
-    switch (motion) {
-    case CHASSIS_FORWARD: return Chassis_InverseMotionControl(0.0f, speed, 0.0f);
-    case CHASSIS_BACKWARD: return Chassis_InverseMotionControl(0.0f, -speed, 0.0f);
-    case CHASSIS_LEFT: return Chassis_InverseMotionControl(-speed, 0.0f, 0.0f);
-    case CHASSIS_RIGHT: return Chassis_InverseMotionControl(speed, 0.0f, 0.0f);
-    case CHASSIS_ROTATE_LEFT: return Chassis_InverseMotionControl(0.0f, 0.0f, speed);
-    case CHASSIS_ROTATE_RIGHT: return Chassis_InverseMotionControl(0.0f, 0.0f, -speed);
-    default: Chassis_Stop(); return 0U;
-    }
-}

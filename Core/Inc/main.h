@@ -50,7 +50,7 @@ extern "C" {
 /**
  * @brief 当前PBRoBot构建的应用配置。
  *
- * 所有运行档中必须且只能选一个。默认单段底盘调试，任务编排档另选。
+ * 所有运行档中必须且只能选一个。默认X+20cm路线试跑，单段调试档可另选。
  * 被动视觉报告档只初始化K230链路与UART4
  * 报告，绝不初始化任何底盘或电机；厘米路线测试用数据表描述单段或多段命令，
  * 不按物理方向派生profile；已实物通过的四路脉冲档、IMU短回归档和恒速
@@ -59,13 +59,12 @@ extern "C" {
 #define APP_PROFILE_STEP_TEST             0U
 #define APP_PROFILE_IMU_SHORT_REGRESSION  0U
 #define APP_PROFILE_CONSTANT_HEADING_HOLD 0U
-#define APP_PROFILE_CHASSIS_SINGLE_SEGMENT 1U
-#define APP_PROFILE_CM_ROUTE_TEST         0U
+#define APP_PROFILE_CHASSIS_SINGLE_SEGMENT 0U
+#define APP_PROFILE_CM_ROUTE_TEST         1U
 #define APP_PROFILE_VISION_DISTANCE_ALIGN 0U
 #define APP_PROFILE_PASSIVE_VISION_REPORT 0U
 #define APP_PROFILE_ARM_TUNE              0U
 #define APP_PROFILE_ARM_GRASP_CAPTURE     0U
-#define APP_PROFILE_LEGACY_MODULES        0U
 
 #if (APP_PROFILE_STEP_TEST + APP_PROFILE_IMU_SHORT_REGRESSION + \
      APP_PROFILE_CONSTANT_HEADING_HOLD + APP_PROFILE_CHASSIS_SINGLE_SEGMENT + \
@@ -73,22 +72,11 @@ extern "C" {
      APP_PROFILE_VISION_DISTANCE_ALIGN + \
      APP_PROFILE_PASSIVE_VISION_REPORT + \
      APP_PROFILE_ARM_TUNE + \
-     APP_PROFILE_ARM_GRASP_CAPTURE + \
-     APP_PROFILE_LEGACY_MODULES) != 1U
+     APP_PROFILE_ARM_GRASP_CAPTURE) != 1U
 #error "Exactly one PBRoBot application profile must be selected"
 #endif
 
-/**
- * @brief 底盘执行层后端选择。
- *
- * 当前已实物通过的原版脉冲档和恒速航向保持档都使用直连STEP/DIR/EN后端；
- * 保留的旧应用档仍使用USART3 StepMotor后端。任何新脉冲整车档都必须显式
- * 加入本表达式，不能靠恢复旧StepMotor入口间接驱动本PCB。
- */
-#define CHASSIS_USE_STEP_BACKEND  \
-  (APP_PROFILE_STEP_TEST || APP_PROFILE_CONSTANT_HEADING_HOLD || \
-   APP_PROFILE_CHASSIS_SINGLE_SEGMENT || APP_PROFILE_CM_ROUTE_TEST || \
-   APP_PROFILE_VISION_DISTANCE_ALIGN)
+/* 底盘执行仅使用当前 STEP/DIR/EN；运行档互斥检查独立保留。 */
 
 /* USER CODE END EM */
 

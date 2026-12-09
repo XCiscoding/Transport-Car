@@ -1,0 +1,4 @@
+# Included after CubeIDE-generated prerequisites have been parsed.
+# Quote the complete filename only for secondary-tool recipe expansion.
+# Keep generated files untouched and preserve escaped target/prerequisite names.
+$(SIZE_OUTPUT) $(OBJDUMP_LIST): private EXECUTABLES = "$(BUILD_ARTIFACT)"

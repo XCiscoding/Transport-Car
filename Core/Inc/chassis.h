@@ -1,13 +1,6 @@
 #ifndef CHASSIS_H
 #define CHASSIS_H
 #include <stdint.h>
-/* Same X layout and equal-weight initial settings as the junior's Chassis.c. */
-#define CHASSIS_WHEEL_PATTERN_X 1U
-/* Body +X points right and +Y points forward. On 2026-10-03, after the
- * wheel installation was corrected, reference vx=-50 produced physical +X.
- * Calibrate only X at the reference-mixer boundary; do not couple W to it. */
-#define CHASSIS_X_INPUT_POLARITY (-1.0f)
-
 /* The direct-step donor numbers its physical wheels as M1=left-front,
  * M2=right-front, M3=left-rear and M4=right-rear.  Direction-pin polarity is
  * already absorbed by motor_board_config.h, so wheel RPM signs below must not
@@ -27,11 +20,6 @@ typedef struct {
     float motor3_rpm;
     float motor4_rpm;
 } ChassisDirectWheelRpm;
-/** @brief 供独立基础动作测试使用的车体运动方向。 */
-typedef enum {
-    CHASSIS_FORWARD, CHASSIS_BACKWARD, CHASSIS_LEFT, CHASSIS_RIGHT,
-    CHASSIS_ROTATE_LEFT, CHASSIS_ROTATE_RIGHT
-} ChassisMotion;
 /**
  * @brief 初始化底盘执行层并保持所有电机停止。
  *
@@ -42,7 +30,7 @@ void Chassis_Init(void);
 /**
  * @brief 立即停止当前底盘输出。
  *
- * 直脉冲后端会停止PWM并失能全部四路；旧USART3后端仅清空历史目标缓存。
+ * 停止PWM并失能全部四路。
  * 恒速HOLD测试的正常结束、超时和全部故障都必须收敛到本函数。
  */
 void Chassis_Stop(void);
@@ -90,29 +78,4 @@ uint8_t Chassis_ApplyCommand(float route_vx, float route_vy,
  */
 uint8_t Chassis_MoveConstant(float vx, float vy, float heading_w);
 
-/**
- * @brief 兼容历史调用的车体逆运动学入口。
- * @param v_x 横向速度，单位RPM。
- * @param v_y 纵向速度，单位RPM。
- * @param w 旋转速度，单位RPM。
- * @return 1表示目标已接受；0表示输入或后端失败。
- */
-uint8_t Chassis_InverseMotionControl(float v_x, float v_y, float w);
-
-/**
- * @brief 兼容旧路线层的坐标旋转与航向闭环入口。
- * @param vx 路线坐标横向速度，单位RPM。
- * @param vy 路线坐标纵向速度，单位RPM。
- * @param theta_degrees 路线坐标到车体坐标的角度差，单位度。
- * @return 1表示命令提交成功；0表示航向或执行失败并停车。
- */
-uint8_t Chassis_SetSpeed(float vx, float vy, float theta_degrees);
-
-/**
- * @brief 为独立方向测试生成一组固定车体速度目标。
- * @param motion 前进、后退、横移或原地旋转枚举。
- * @param speed_rpm 无符号速度幅值，单位RPM。
- * @return 1表示目标已接受；0表示枚举无效并停车。
- */
-uint8_t Chassis_PrepareMotion(ChassisMotion motion, uint16_t speed_rpm);
 #endif

@@ -5,15 +5,6 @@
 #include "vision_link.h"
 #include "vision_uart.h"
 
-/* This image is a passive UART/vision proof. Keep every motor path suppressed
- * until the binary protocol, sign, LOST and timeout behaviour pass on hardware. */
-#ifndef VISION_LINK_TEST_ACTIVE
-#define VISION_LINK_TEST_ACTIVE 1U
-#endif
-#if VISION_LINK_TEST_ACTIVE != 0U && VISION_LINK_TEST_ACTIVE != 1U
-#error "Invalid VISION_LINK_TEST_ACTIVE"
-#endif
-
 typedef enum {
     VISION_MODE_IDLE = 0,
     VISION_MODE_TRACK,

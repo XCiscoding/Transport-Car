@@ -48,12 +48,7 @@
 #include "arm_grasp_stage_panel.h"
 #endif
 #else
-#include "imu_ms901m.h"
-#include "step_motor.h"
-#include "motor_test.h"
-#include "chassis.h"
-#include "chassis_heading.h"
-#include "vision.h"
+#error "Unsupported application profile"
 #endif
 
 /* Private typedef -----------------------------------------------------------*/
@@ -691,7 +686,7 @@ static void VisionAlign_Service(void)
  *
  * 一次性脉冲档只运行四路STEP/DIR/EN证明；IMU短回归档初始化同一电机
  * 后端后持续全停；恒速HOLD档只运行一次100 RPM测试。默认单段调试
- * 和整车任务档均由 ChassisApp 等待明确启动，再由各自入口拥有底盘推进。
+ * 和路线试跑档均由 ChassisApp 初始化成功后申请一次运行，再由各自入口拥有底盘推进。
  * @retval int 本嵌入式入口不返回。
   */
 int main(void)
@@ -771,21 +766,6 @@ int main(void)
     Error_Handler();
   }
 
-#else
-  ImuMs901m_Init();
-  ChassisHeading_Init();
-
-#if VISION_LINK_TEST_ACTIVE
-  Vision_Init();
-
-#endif
-
-#if !IMU_ONLY_TEST_ACTIVE && !VISION_LINK_TEST_ACTIVE
-  StepMotor_Init();
-  Chassis_Init();
-  MotorTest_Init();
-
-#endif
 #endif
 
   while (1)
@@ -830,21 +810,7 @@ int main(void)
     ArmTune_Service(HAL_GetTick());
     HAL_Delay(1U);
 #else
-    /* 历史综合档：依次服务IMU、航向、可选视觉和旧MotorTest编排。 */
-    ImuMs901m_Service();
-    ChassisHeading_Service();
-#if VISION_LINK_TEST_ACTIVE
-    Vision_Service();
-#endif
-#if !IMU_ONLY_TEST_ACTIVE && !VISION_LINK_TEST_ACTIVE
-    MotorTest_Service();
-    if (!MotorTest_NeedsFastService())
-    {
-      HAL_Delay(1U);
-    }
-#else
-    HAL_Delay(1U);
-#endif
+#error "Unsupported application profile"
 #endif
   }
 }

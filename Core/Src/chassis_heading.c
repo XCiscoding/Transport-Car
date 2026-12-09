@@ -12,13 +12,6 @@ static uint32_t checksum_base, length_base, uart_base;
 static uint32_t last_trace_ms;
 static uint8_t control_started;
 
-static int32_t NormalizeTenths(int32_t angle)
-{
-    while (angle > 1800) angle -= 3600;
-    while (angle < -1800) angle += 3600;
-    return angle;
-}
-
 static void ConfigureHoldPid(void)
 {
     const PidPosition config = {
@@ -29,19 +22,9 @@ static void ConfigureHoldPid(void)
     pid = config;
 }
 
-static void ConfigureTurnPid(void)
-{
-    const PidPosition config = {
-        .kp = CHASSIS_TURN_KP, .ki = CHASSIS_TURN_KI,
-        .kd = CHASSIS_TURN_KD, .deadband = CHASSIS_TURN_DEADBAND_DEG,
-        .out_limit = CHASSIS_TURN_LIMIT_RPM, .integral_limit = 0.0f
-    };
-    pid = config;
-}
-
 static void RecordTrace(uint32_t now)
 {
-#if (CHASSIS_HEADING_LOW_SPEED_TEST || CHASSIS_HEADING_TURN_TEST) && !IMU_ONLY_TEST_ACTIVE
+#if CHASSIS_HEADING_LOW_SPEED_TEST && !IMU_ONLY_TEST_ACTIVE
     if (chassis_heading_trace_count < CHASSIS_HEADING_TRACE_CAPACITY &&
         (chassis_heading_trace_count == 0U ||
          now - last_trace_ms >= CHASSIS_HEADING_TRACE_PERIOD_MS)) {
@@ -164,66 +147,9 @@ uint8_t ChassisHeading_IsHealthy(void)
     return 1U;
 }
 
-uint8_t ChassisHeading_SetTarget(float target_degrees)
-{
-    int32_t target;
-    if (chassis_heading_diag.state != HEADING_ACTIVE ||
-        chassis_heading_diag.mode != HEADING_MODE_HOLD || !isfinite(target_degrees) ||
-        target_degrees < -180.0f || target_degrees > 180.0f) return 0U;
-    target = (int32_t)lroundf(target_degrees * 10.0f);
-    chassis_heading_diag.target_yaw_tenths = NormalizeTenths(target);
-    chassis_heading_diag.error_tenths = ImuMs901m_AngleDifference(
-        chassis_heading_diag.target_yaw_tenths, imu_ms901m_diag.data.yaw_tenths);
-    return 1U;
-}
-
-uint8_t ChassisHeading_AddTarget(float delta_degrees)
-{
-    int32_t delta;
-    if (chassis_heading_diag.state != HEADING_ACTIVE ||
-        chassis_heading_diag.mode != HEADING_MODE_HOLD || !isfinite(delta_degrees) ||
-        delta_degrees < -180.0f || delta_degrees > 180.0f) return 0U;
-    delta = (int32_t)lroundf(delta_degrees * 10.0f);
-    chassis_heading_diag.target_yaw_tenths = NormalizeTenths(
-        chassis_heading_diag.target_yaw_tenths + delta);
-    chassis_heading_diag.error_tenths = ImuMs901m_AngleDifference(
-        chassis_heading_diag.target_yaw_tenths, imu_ms901m_diag.data.yaw_tenths);
-    return 1U;
-}
-
-float ChassisHeading_GetErrorDegrees(void)
+static float ChassisHeading_GetErrorDegrees(void)
 {
     return (float)chassis_heading_diag.error_tenths / 10.0f;
-}
-
-uint8_t ChassisHeading_StartTurn(float delta_degrees)
-{
-    const uint32_t now = HAL_GetTick();
-    if (!isfinite(delta_degrees) || fabsf(delta_degrees) > CHASSIS_TURN_MAX_DELTA_DEG ||
-        fabsf(delta_degrees) <= CHASSIS_TURN_DEADBAND_DEG ||
-        chassis_heading_diag.mode != HEADING_MODE_HOLD ||
-        !ChassisHeading_IsHealthy() || !ChassisHeading_AddTarget(delta_degrees))
-        return 0U;
-    ConfigureTurnPid();
-    PidPosition_Reset(&pid);
-    control_started = 0U;
-    chassis_heading_diag.mode = HEADING_MODE_TURN;
-    chassis_heading_diag.turn_complete = 0U;
-    chassis_heading_diag.turn_started_ms = now;
-    chassis_heading_diag.settle_started_ms = 0U;
-    chassis_heading_diag.commanded_delta_tenths =
-        (int32_t)lroundf(delta_degrees * 10.0f);
-    chassis_heading_diag.correction_rpm = 0.0f;
-    chassis_heading_diag.p_out = 0.0f;
-    chassis_heading_diag.i_out = 0.0f;
-    chassis_heading_diag.d_out = 0.0f;
-    return 1U;
-}
-
-uint8_t ChassisHeading_IsTurnComplete(void)
-{
-    return (uint8_t)(chassis_heading_diag.state == HEADING_ACTIVE &&
-                     chassis_heading_diag.turn_complete != 0U);
 }
 
 uint8_t ChassisHeading_Compute(float *correction)
@@ -232,44 +158,10 @@ uint8_t ChassisHeading_Compute(float *correction)
     if (!correction) { Fault(HEADING_PARAMETER); return 0U; }
     *correction = 0.0f;
     if (!ChassisHeading_IsHealthy()) return 0U;
-    if ((chassis_heading_diag.mode == HEADING_MODE_TURN ||
-         chassis_heading_diag.mode == HEADING_MODE_SETTLE) &&
-        now - chassis_heading_diag.turn_started_ms >= CHASSIS_TURN_TIMEOUT_MS) {
-        Fault(HEADING_TURN_TIMEOUT);
-        return 0U;
-    }
     if (!control_started || now - chassis_heading_diag.last_control_ms >= CHASSIS_HEADING_PERIOD_MS)
     {
-        float requested, change;
+        float requested;
         float error = ChassisHeading_GetErrorDegrees();
-        uint8_t turning = (uint8_t)(chassis_heading_diag.mode == HEADING_MODE_TURN ||
-                                    chassis_heading_diag.mode == HEADING_MODE_SETTLE);
-        if (turning) {
-            if (fabsf(error) <= CHASSIS_TURN_SETTLE_TOLERANCE_DEG) {
-                if (chassis_heading_diag.mode == HEADING_MODE_TURN) {
-                    chassis_heading_diag.mode = HEADING_MODE_SETTLE;
-                    chassis_heading_diag.settle_started_ms = now;
-                } else if (now - chassis_heading_diag.settle_started_ms >=
-                           CHASSIS_TURN_SETTLE_MS) {
-                    chassis_heading_diag.mode = HEADING_MODE_HOLD;
-                    chassis_heading_diag.turn_complete = 1U;
-                    chassis_heading_diag.correction_rpm = 0.0f;
-                    chassis_heading_diag.p_out = 0.0f;
-                    chassis_heading_diag.i_out = 0.0f;
-                    chassis_heading_diag.d_out = 0.0f;
-                    chassis_heading_diag.last_control_ms = now;
-                    chassis_heading_diag.control_updates++;
-                    ConfigureHoldPid();
-                    PidPosition_Reset(&pid);
-                    control_started = 0U;
-                    RecordTrace(now);
-                    return 1U;
-                }
-            } else if (chassis_heading_diag.mode == HEADING_MODE_SETTLE) {
-                chassis_heading_diag.mode = HEADING_MODE_TURN;
-                chassis_heading_diag.settle_started_ms = 0U;
-            }
-        }
         /* Angle wrap must not inject a 360-degree derivative impulse. */
         if (pid.primed) {
             if (error - pid.error > 180.0f) pid.error += 360.0f;
@@ -281,14 +173,7 @@ uint8_t ChassisHeading_Compute(float *correction)
         /* Preserve target-current PID semantics, then adapt its output once
          * to the verified IMU/mixer polarity of this physical chassis. */
         requested = CHASSIS_HEADING_CORRECTION_POLARITY * pid.out;
-        if (turning) {
-            change = requested - chassis_heading_diag.correction_rpm;
-            if (change > CHASSIS_TURN_SLEW_RPM_PER_UPDATE)
-                change = CHASSIS_TURN_SLEW_RPM_PER_UPDATE;
-            else if (change < -CHASSIS_TURN_SLEW_RPM_PER_UPDATE)
-                change = -CHASSIS_TURN_SLEW_RPM_PER_UPDATE;
-            chassis_heading_diag.correction_rpm += change;
-        } else chassis_heading_diag.correction_rpm = requested;
+        chassis_heading_diag.correction_rpm = requested;
         chassis_heading_diag.p_out = CHASSIS_HEADING_CORRECTION_POLARITY * pid.p_out;
         chassis_heading_diag.i_out = CHASSIS_HEADING_CORRECTION_POLARITY * pid.i_out;
         chassis_heading_diag.d_out = CHASSIS_HEADING_CORRECTION_POLARITY * pid.d_out;
@@ -299,22 +184,4 @@ uint8_t ChassisHeading_Compute(float *correction)
     }
     *correction = chassis_heading_diag.correction_rpm;
     return 1U;
-}
-float ChassisHeading_DirectionDeltaDegrees(void)
-{
-    return (float)ImuMs901m_AngleDifference(imu_ms901m_diag.data.yaw_tenths,
-                  chassis_heading_diag.target_yaw_tenths) / 10.0f;
-}
-void ChassisHeading_Service(void)
-{
-#if IMU_ONLY_TEST_ACTIVE
-    float unused;
-    if (chassis_heading_diag.state == HEADING_WAITING) {
-        (void)ChassisHeading_IsHealthy(); /* Keep waiting-state observation truthful. */
-        (void)ChassisHeading_ArmCurrent();
-    }
-    if (chassis_heading_diag.state == HEADING_ACTIVE) (void)ChassisHeading_Compute(&unused);
-#else
-    if (chassis_heading_diag.state == HEADING_ACTIVE) (void)ChassisHeading_IsHealthy();
-#endif
 }

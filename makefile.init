@@ -1,4 +1,3 @@
-# Use Windows command execution for CubeIDE's bundled GNU Make.
+# Use Windows command syntax and propagate each recipe failure.
 SHELL := cmd.exe
 .SHELLFLAGS := /c
-.ONESHELL:

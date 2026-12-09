@@ -1,7 +1,5 @@
 #include "mission.h"
-
 #include "chassis_move.h"
-
 #include <assert.h>
 
 typedef struct {
@@ -11,110 +9,72 @@ typedef struct {
 } CapturedMove;
 
 static CapturedMove captured_moves[8];
-static uint32_t move_calls;
-static uint32_t stop_calls;
-static uint32_t service_calls;
+static uint32_t move_calls, stop_calls, service_calls;
 static uint8_t accept_move = 1U;
 static ChassisMoveStatus service_status = CHASSIS_MOVE_IN_PROGRESS;
 
-/** @brief 记录任务层提交的厘米命令，不接触硬件。 */
+/** @brief 记录当前任务实际提交的厘米命令，拒绝时不产生移动。 */
 uint8_t Chassis_MoveCm(int16_t x_rpm, int16_t y_rpm, uint16_t distance_cm)
 {
     if (accept_move == 0U || move_calls >= 8U) return 0U;
-    captured_moves[move_calls].x_rpm = x_rpm;
-    captured_moves[move_calls].y_rpm = y_rpm;
-    captured_moves[move_calls].distance_cm = distance_cm;
-    move_calls++;
+    captured_moves[move_calls++] = (CapturedMove){x_rpm, y_rpm, distance_cm};
     return 1U;
 }
 
-/** @brief 返回可控的厘米段状态，验证任务层不会抢跑。 */
+/** @brief 返回可控段状态，检查任务不会在运动未完成时重复提交。 */
 ChassisMoveStatus Chassis_Service(void)
 {
     service_calls++;
     return service_status;
 }
 
-/** @brief 记录统一停车出口。 */
+/** @brief 记录统一停车出口，验证正常与故障路径的锁存。 */
 void Chassis_Stop(void)
 {
     stop_calls++;
 }
 
-/** @brief 验证Y+完成后直接进入X-及完整地图路线的停机锁存。 */
+/** @brief 验证当前X+20cm路线、完成不循环、再次初始化及失败锁停。 */
 int main(void)
 {
-    Mission_Init();
+    Mission_InitBenchRoute();
     assert(Mission_Service() == MISSION_IDLE);
     assert(move_calls == 0U && service_calls == 0U && stop_calls == 0U);
     assert(Mission_Start() == 1U);
     assert(Mission_Start() == 0U);
     assert(move_calls == 1U);
-    assert(captured_moves[0].x_rpm == 0);
-    assert(captured_moves[0].y_rpm == 75);
-    assert(captured_moves[0].distance_cm == 70U);
+    assert(captured_moves[0].x_rpm == 25 && captured_moves[0].y_rpm == 0);
+    assert(captured_moves[0].distance_cm == 20U);
     assert(Mission_Service() == MISSION_IN_PROGRESS);
     assert(move_calls == 1U);
+
     service_status = CHASSIS_MOVE_COMPLETE;
-    assert(Mission_Service() == MISSION_IN_PROGRESS);
-    assert(move_calls == 2U);
-    assert(captured_moves[1].x_rpm == -60);
-    assert(captured_moves[1].y_rpm == 0);
-    assert(captured_moves[1].distance_cm == 73U);
-
-    assert(Mission_Service() == MISSION_IN_PROGRESS);
-    assert(move_calls == 3U);
-    assert(captured_moves[2].x_rpm == 0);
-    assert(captured_moves[2].y_rpm == 90);
-    assert(captured_moves[2].distance_cm == 104U);
-
-    assert(Mission_Service() == MISSION_IN_PROGRESS);
-    assert(move_calls == 4U);
-    assert(captured_moves[3].x_rpm == -75);
-    assert(captured_moves[3].y_rpm == 0);
-    assert(captured_moves[3].distance_cm == 90U);
-
-    assert(Mission_Service() == MISSION_IN_PROGRESS);
-    assert(move_calls == 5U);
-    assert(captured_moves[4].x_rpm == 0);
-    assert(captured_moves[4].y_rpm == 75);
-    assert(captured_moves[4].distance_cm == 105U);
-
-    assert(Mission_Service() == MISSION_IN_PROGRESS);
-    assert(move_calls == 6U);
-    assert(captured_moves[5].x_rpm == 75);
-    assert(captured_moves[5].y_rpm == 0);
-    assert(captured_moves[5].distance_cm == 300U);
-
-    assert(Mission_Service() == MISSION_IN_PROGRESS);
-    assert(move_calls == 7U);
-    assert(captured_moves[6].x_rpm == 0);
-    assert(captured_moves[6].y_rpm == -75);
-    assert(captured_moves[6].distance_cm == 260U);
-
     assert(Mission_Service() == MISSION_COMPLETE);
-    assert(stop_calls >= 1U);
+    assert(stop_calls == 1U);
     assert(Mission_Service() == MISSION_COMPLETE);
-    assert(move_calls == 7U);
-
     assert(Mission_Start() == 0U);
+    assert(move_calls == 1U && stop_calls == 1U);
 
-    move_calls = 0U;
-    Mission_Init();
-    assert(Mission_Start() == 1U);
+    service_status = CHASSIS_MOVE_IN_PROGRESS;
+    Mission_InitBenchRoute();
+    assert(Mission_Start() == 1U && move_calls == 2U);
+    assert(captured_moves[1].x_rpm == 25 && captured_moves[1].y_rpm == 0);
+    assert(captured_moves[1].distance_cm == 20U);
     service_status = CHASSIS_MOVE_FAILED;
+    const uint32_t stops_before_failure = stop_calls;
     assert(Mission_Service() == MISSION_FAILED);
-    assert(move_calls == 1U);
-    const uint32_t stop_after_failure = stop_calls;
-    assert(Mission_Service() == MISSION_FAILED);
-    assert(Mission_Start() == 0U);
-    assert(move_calls == 1U && stop_calls == stop_after_failure);
+    assert(stop_calls == stops_before_failure + 1U);
+    const uint32_t stops_after_failure = stop_calls;
+    assert(Mission_Service() == MISSION_FAILED && Mission_Start() == 0U);
+    assert(move_calls == 2U && stop_calls == stops_after_failure);
 
-    Mission_Init();
+    Mission_InitBenchRoute();
     accept_move = 0U;
     assert(Mission_Start() == 0U);
     assert(Mission_Service() == MISSION_FAILED);
-    assert(stop_calls == stop_after_failure + 1U);
-
+    assert(stop_calls == stops_after_failure + 1U);
+    assert(move_calls == 2U);
+    assert(Mission_Service() == MISSION_FAILED && Mission_Start() == 0U);
+    assert(stop_calls == stops_after_failure + 1U);
     return 0;
 }

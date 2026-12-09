@@ -50,6 +50,7 @@ uint8_t Chassis_MoveCm(int16_t x_rpm, int16_t y_rpm,
 {
     ChassisRouteSegment segment;
     if (BuildSegment(x_rpm, y_rpm, distance_cm, &segment) == 0U) {
+        ChassisRouteRunner_Reject();
         return 0U;
     }
     return ChassisRouteRunner_Init(&segment);
@@ -62,10 +63,10 @@ uint8_t Chassis_MoveCm(int16_t x_rpm, int16_t y_rpm,
 ChassisMoveStatus Chassis_Service(void)
 {
     ChassisRouteRunner_Service();
-    if (chassis_route_runner_diag.state != CHASSIS_ROUTE_RUNNER_STOP_LATCHED) {
+    if (!ChassisRouteRunner_IsFinished()) {
         return CHASSIS_MOVE_IN_PROGRESS;
     }
-    return (chassis_route_runner_diag.completed != 0U)
+    return (ChassisRouteRunner_IsComplete())
         ? CHASSIS_MOVE_COMPLETE
         : CHASSIS_MOVE_FAILED;
 }

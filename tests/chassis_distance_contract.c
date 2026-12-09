@@ -11,7 +11,7 @@ static int NearlyEqual(float actual, float expected, float tolerance)
     return fabsf(actual - expected) <= tolerance;
 }
 
-/** @brief 验证70mm理论值、分轴标定和四轮脉冲投影合同。 */
+/** @brief 验证100mm理论值、分轴标定和四轮脉冲投影合同。 */
 int main(void)
 {
     const float theoretical = ChassisDistance_BaseStepsPerCm();
@@ -20,7 +20,7 @@ int main(void)
     ChassisWheelSteps wheel_steps;
     uint32_t target_steps = 0U;
 
-    assert(NearlyEqual(theoretical, 145.513f, 0.01f));
+    assert(NearlyEqual(theoretical, 101.859f, 0.01f));
     assert(NearlyEqual(ChassisDistance_StepsPerCm(CHASSIS_DISTANCE_AXIS_X),
                        x_steps_per_cm, 0.001f));
     assert(NearlyEqual(ChassisDistance_StepsPerCm(CHASSIS_DISTANCE_AXIS_Y),

@@ -30,6 +30,13 @@ void ChassisRouteRunner_Service(void)
     service_calls++;
 }
 
+/** @brief 模拟查询接口，门面不依赖诊断结构布局。 */
+uint8_t ChassisRouteRunner_IsFinished(void) { return chassis_route_runner_diag.state == CHASSIS_ROUTE_RUNNER_STOP_LATCHED; }
+/** @brief 模拟软件完成。 */
+uint8_t ChassisRouteRunner_IsComplete(void) { return chassis_route_runner_diag.completed != 0U; }
+/** @brief 模拟无效门面命令的拒绝记录。 */
+void ChassisRouteRunner_Reject(void) { }
+
 /**
  * @brief 比较两个浮点合同值是否在测试容差内相等。
  * @param left 左值。

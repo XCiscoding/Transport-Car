@@ -1,5 +1,4 @@
 #include "chassis_route_runner.h"
-
 #include "chassis.h"
 #include "chassis_config.h"
 #include "chassis_distance.h"
@@ -7,263 +6,246 @@
 #include "imu_ms901m.h"
 #include "motor.h"
 #include "motor_units.h"
-
 #include <math.h>
 
 volatile ChassisRouteRunnerDiagnostics chassis_route_runner_diag;
-
+volatile ChassisRouteRunnerDiagnostics chassis_route_history[CHASSIS_ROUTE_HISTORY_CAPACITY];
+volatile uint32_t chassis_route_history_count;
+volatile uint32_t chassis_route_last_reject_reason;
 static ChassisRouteSegment route_segment;
 static ChassisRouteResolvedSegment resolved_segment;
 static uint8_t route_segment_present;
-static uint32_t last_applied_control_update;
 
-/**
- * @brief 统一停止底盘、结束航向控制并锁存首个停止原因。
- * @param reason 正常完成或首个失败原因。
- */
+/** @brief 判断当前段已锁存终态；不把未初始化状态当成完成。 */
+uint8_t ChassisRouteRunner_IsFinished(void)
+{
+    return chassis_route_runner_diag.state == CHASSIS_ROUTE_RUNNER_STOP_LATCHED;
+}
+
+/** @brief 返回软件完成，不包含地面停点或物理停稳的验收。 */
+uint8_t ChassisRouteRunner_IsComplete(void)
+{
+    return ChassisRouteRunner_IsFinished() && chassis_route_runner_diag.completed;
+}
+
+/** @brief 全停并锁存最终快照；正常路径只在零速和静置后进入，故障立即进入。 */
 static void ChassisRouteRunner_Stop(ChassisRouteStopReason reason)
 {
     Chassis_Stop();
     ChassisHeading_EndMotion();
     chassis_route_runner_diag.last_heading_w_rpm = 0.0f;
+    chassis_route_runner_diag.last_base_speed_scale = 0.0f;
+    chassis_route_runner_diag.commanded_speed_rpm = 0.0f;
     chassis_route_runner_diag.stop_reason = (uint32_t)reason;
-    chassis_route_runner_diag.completed =
-        (reason == CHASSIS_ROUTE_STOP_COMPLETE) ? 1U : 0U;
+    chassis_route_runner_diag.completed = reason == CHASSIS_ROUTE_STOP_COMPLETE;
     chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_STOP_LATCHED;
     chassis_route_runner_diag.state_started_ms = HAL_GetTick();
+    if (chassis_route_history_count < CHASSIS_ROUTE_HISTORY_CAPACITY)
+        chassis_route_history[chassis_route_history_count++] = chassis_route_runner_diag;
 }
 
-/**
- * @brief 根据目标STEP数和基础RPM估算无滑移理论运行时间。
- * @return 理论运行时间，单位毫秒；参数无效时返回0。
- */
-static uint32_t ChassisRouteRunner_ExpectedRunMs(void)
+/** @brief 门面参数不合法时记录失败；若已有运动则仅拒绝新请求，不破坏当前段。 */
+void ChassisRouteRunner_Reject(void)
 {
-    float duration_ms;
-
-    if (route_segment.speed_rpm <= 0.0f) {
-        return 0U;
-    }
-    duration_ms = ((float)resolved_segment.target_steps * 60000.0f) /
-                  ((float)MOTOR_STEPS_PER_REV * route_segment.speed_rpm);
-    if (!isfinite(duration_ms) || duration_ms < 1.0f ||
-        duration_ms > 4294967000.0f) {
-        return 0U;
-    }
-    duration_ms += (float)CHASSIS_ROUTE_START_RAMP_MS;
-    if (duration_ms > 4294967000.0f) {
-        return 0U;
-    }
-    return (uint32_t)(duration_ms + 0.5f);
+    chassis_route_last_reject_reason = CHASSIS_ROUTE_STOP_INVALID_ARGUMENT;
+    if (route_segment_present && !ChassisRouteRunner_IsFinished()) return;
+    chassis_route_runner_diag = (ChassisRouteRunnerDiagnostics){0};
+    chassis_route_runner_diag.resolve_status = CHASSIS_ROUTE_RESOLVE_INVALID_ARGUMENT;
+    ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_INVALID_ARGUMENT);
 }
 
-/** @brief 返回当前段的统一平移/航向比例，不更改目标STEP或坐标语义。 */
-static float ChassisRouteRunner_StartRampScale(uint32_t now)
-{
-    float elapsed_ratio;
-
-    if (chassis_route_runner_diag.state != CHASSIS_ROUTE_RUNNER_START_RAMP ||
-        CHASSIS_ROUTE_START_RAMP_MS == 0U) {
-        return 1.0f;
-    }
-    if ((uint32_t)(now - chassis_route_runner_diag.ramp_started_ms) >=
-        CHASSIS_ROUTE_START_RAMP_MS) {
-        return 1.0f;
-    }
-    elapsed_ratio = (float)(now - chassis_route_runner_diag.ramp_started_ms) /
-                    (float)CHASSIS_ROUTE_START_RAMP_MS;
-    return CHASSIS_ROUTE_START_RAMP_INITIAL_RATIO +
-           (1.0f - CHASSIS_ROUTE_START_RAMP_INITIAL_RATIO) * elapsed_ratio;
-}
-
-/** @brief 对路线基础XY和航向修正使用同一比例提交，避免斜坡内改变运动向量。 */
-static uint8_t ChassisRouteRunner_Submit(float heading_w, float speed_scale)
-{
-    return Chassis_MoveConstant(resolved_segment.internal_vx_rpm * speed_scale,
-                                resolved_segment.internal_vy_rpm * speed_scale,
-                                heading_w * speed_scale);
-}
-
-/**
- * @brief 读取四轮带符号STEP并更新物理路线进度诊断。
- * @return 按目标方向归一化后的平移STEP数。
- */
+/** @brief 从四轮同一时刻的脉冲投影计算估计行程，绝不当作实测距离。 */
 static float ChassisRouteRunner_UpdateProgress(void)
 {
-    const ChassisWheelSteps wheel_steps = {
-        (float)Motor_GetSignedStepCount(MOTOR_ID_1),
-        (float)Motor_GetSignedStepCount(MOTOR_ID_2),
-        (float)Motor_GetSignedStepCount(MOTOR_ID_3),
-        (float)Motor_GetSignedStepCount(MOTOR_ID_4)
-    };
-    float projected_steps = ChassisDistance_ProjectSteps(
-        resolved_segment.step_projection, &wheel_steps);
-    float directed_steps = (float)resolved_segment.distance_sign * projected_steps;
-    float steps_per_cm = ChassisDistance_StepsPerCm(resolved_segment.distance_axis);
-
-    chassis_route_runner_diag.progress_steps =
-        (int32_t)lroundf(directed_steps);
-    chassis_route_runner_diag.progress_cm =
-        (steps_per_cm > 0.0f) ? directed_steps / steps_per_cm : 0.0f;
-    return directed_steps;
+    int32_t counts[MOTOR_ID_COUNT];
+    ChassisWheelSteps wheels;
+    float progress, steps_per_cm;
+    Motor_GetSignedStepSnapshot(counts);
+    wheels = (ChassisWheelSteps){(float)counts[0], (float)counts[1],
+                                (float)counts[2], (float)counts[3]};
+    progress = (float)resolved_segment.distance_sign *
+        ChassisDistance_ProjectSteps(resolved_segment.step_projection, &wheels);
+    steps_per_cm = ChassisDistance_StepsPerCm(resolved_segment.distance_axis);
+    chassis_route_runner_diag.progress_steps = (int32_t)lroundf(progress);
+    chassis_route_runner_diag.progress_cm = progress / steps_per_cm;
+    chassis_route_runner_diag.remaining_cm = route_segment.distance_cm -
+                                           chassis_route_runner_diag.progress_cm;
+    return progress;
 }
 
-/**
- * @brief 对已解析路线锁定起步航向、计数清零并提交唯一一次启动命令。
- *
- * 任一前置条件失败都调用统一停车出口，成功后进入RUN_ONCE。
- */
+/** @brief 统一缩放平移与纠偏；减速不会改变两者比例，不在电机层制造曲线。 */
+static uint8_t ChassisRouteRunner_Submit(float heading_w, float speed_rpm)
+{
+    float scale = speed_rpm / route_segment.speed_rpm;
+    if (!Chassis_MoveConstant(resolved_segment.internal_vx_rpm * scale,
+                             resolved_segment.internal_vy_rpm * scale,
+                             heading_w * scale)) return 0U;
+    chassis_route_runner_diag.commanded_speed_rpm = speed_rpm;
+    chassis_route_runner_diag.last_base_speed_scale = scale;
+    chassis_route_runner_diag.last_heading_w_rpm = heading_w * scale;
+    if (speed_rpm > chassis_route_runner_diag.peak_speed_rpm)
+        chassis_route_runner_diag.peak_speed_rpm = speed_rpm;
+    chassis_route_runner_diag.command_submissions++;
+    return 1U;
+}
+
+/** @brief 估算巡航时间并预留完整加减速时间；无进度仍由有限超时终止。 */
+static uint32_t ChassisRouteRunner_ExpectedRunMs(void)
+{
+    float duration = (float)resolved_segment.target_steps * 60000.0f /
+                     ((float)MOTOR_STEPS_PER_REV * route_segment.speed_rpm);
+    duration += 1000.0f * route_segment.speed_rpm *
+        (1.0f / CHASSIS_ROUTE_ACCEL_RPM_PER_S + 1.0f / CHASSIS_ROUTE_DECEL_RPM_PER_S);
+    duration += CHASSIS_ROUTE_OUTPUT_SETTLE_MS;
+    return (isfinite(duration) && duration >= 1.0f && duration < 4000000000.0f)
+        ? (uint32_t)ceilf(duration) : 0U;
+}
+
+/** @brief 锁定本路线首次Yaw，清空段内计数，从零速开始，不发非零启动阶跃。 */
 static void ChassisRouteRunner_Start(void)
 {
     uint32_t index;
-    float heading_w = 0.0f;
-    if (ChassisHeading_ArmCurrent() == 0U) {
+    float heading_w;
+    if (!ChassisHeading_ArmCurrent()) {
         ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_HEADING_ARM);
         return;
     }
-    /* 当前厘米直行段保持起步瞬间Yaw；不得用段内的历史0度字段覆盖它。 */
-    if (ChassisHeading_Compute(&heading_w) == 0U) {
+    if (!ChassisHeading_Compute(&heading_w)) {
         ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_HEADING_FAULT);
         return;
     }
-
-    for (index = 0U; index < (uint32_t)MOTOR_ID_COUNT; ++index) {
+    for (index = 0U; index < MOTOR_ID_COUNT; ++index) {
         Motor_ResetStepCount((MotorId)index);
         Motor_SetStepLimit((MotorId)index, 0U);
     }
     chassis_route_runner_diag.target_steps = resolved_segment.target_steps;
-    chassis_route_runner_diag.expected_run_ms =
-        ChassisRouteRunner_ExpectedRunMs();
+    chassis_route_runner_diag.expected_run_ms = ChassisRouteRunner_ExpectedRunMs();
     chassis_route_runner_diag.run_started_ms = HAL_GetTick();
-    chassis_route_runner_diag.ramp_started_ms = chassis_route_runner_diag.run_started_ms;
-    chassis_route_runner_diag.state_started_ms = chassis_route_runner_diag.run_started_ms;
+    chassis_route_runner_diag.ramp_started_ms = HAL_GetTick();
+    chassis_route_runner_diag.last_command_ms = HAL_GetTick();
     chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_START_RAMP;
-    chassis_route_runner_diag.last_base_speed_scale =
-        ChassisRouteRunner_StartRampScale(chassis_route_runner_diag.run_started_ms);
-    if (ChassisRouteRunner_Submit(heading_w,
-                                  chassis_route_runner_diag.last_base_speed_scale) == 0U) {
+    chassis_route_runner_diag.state_started_ms = HAL_GetTick();
+    if (!ChassisRouteRunner_Submit(heading_w, 0.0f))
         ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_MOTOR_SUBMIT);
-        return;
-    }
-    chassis_route_runner_diag.last_heading_w_rpm =
-        heading_w * chassis_route_runner_diag.last_base_speed_scale;
-    chassis_route_runner_diag.command_submissions = 1U;
-    last_applied_control_update = chassis_heading_diag.control_updates;
 }
 
-/**
- * @brief 校验并复制单段路线配置，在四轮全停时进入BOOT_SAFE。
- * @param segment 待运行的单段路线。
- */
+/** @brief 接受并复制合法单段；失败写出具体原因，忙时不覆盖当前运行的诊断。 */
 uint8_t ChassisRouteRunner_Init(const ChassisRouteSegment *segment)
 {
-    const ChassisRouteRunnerDiagnostics initial = {0};
+    ChassisRouteResolvedSegment candidate;
     ChassisRouteResolveStatus status;
-
-    if (segment == 0 ||
-        (route_segment_present != 0U &&
-         chassis_route_runner_diag.state != CHASSIS_ROUTE_RUNNER_STOP_LATCHED)) {
+    if (route_segment_present && !ChassisRouteRunner_IsFinished()) {
+        chassis_route_last_reject_reason = CHASSIS_ROUTE_STOP_BUSY;
         return 0U;
     }
-    status = ChassisRoute_ResolveSegment(segment, &resolved_segment);
+    status = ChassisRoute_ResolveSegment(segment, &candidate);
+    chassis_route_runner_diag = (ChassisRouteRunnerDiagnostics){0};
+    chassis_route_runner_diag.resolve_status = status;
     if (status != CHASSIS_ROUTE_RESOLVE_OK) {
+        chassis_route_last_reject_reason = CHASSIS_ROUTE_STOP_INVALID_ARGUMENT;
+        ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_INVALID_ARGUMENT);
         return 0U;
     }
-
     Chassis_Stop();
     ChassisHeading_EndMotion();
-    chassis_route_runner_diag = initial;
+    resolved_segment = candidate;
+    route_segment = *segment;
+    route_segment_present = 1U;
+    chassis_route_last_reject_reason = CHASSIS_ROUTE_STOP_NONE;
     chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_BOOT_SAFE;
     chassis_route_runner_diag.state_started_ms = HAL_GetTick();
-    route_segment_present = 1U;
-    route_segment = *segment;
-    chassis_route_runner_diag.resolve_status = (uint32_t)status;
     chassis_route_runner_diag.target_distance_cm = segment->distance_cm;
-    last_applied_control_update = 0U;
+    chassis_route_runner_diag.remaining_cm = segment->distance_cm;
+    chassis_route_runner_diag.direction = segment->direction;
     return 1U;
 }
 
 /**
- * @brief 非阻塞推进一次厘米路线安全状态机。
- *
- * 调用方每轮应先更新IMU；本函数负责稳定、单次运行、距离完成、超时、
- * 航向故障和终态停车，不会从STOP_LATCHED自动重新启动。
+ * @brief 以固定周期生成受加减速度约束的速度，按剩余STEP提前制动。
+ * v^2=2as在STEP/RPM单位中得到v=sqrt(120*a*remaining_steps/steps_per_rev)。
+ * 留出一个控制周期的行程余量；短段自然形成低峰值曲线。低速尾段避免
+ * STEP量化导致无限逼近，到点后只把剩余低速收至零，越程仍如实计数。
  */
+static void ChassisRouteRunner_UpdateSpeed(uint32_t now, float progress, float heading_w)
+{
+    float dt, speed, ceiling, remaining, reserve;
+    uint32_t elapsed = now - chassis_route_runner_diag.last_command_ms;
+    if (elapsed < CHASSIS_ROUTE_COMMAND_PERIOD_MS) return;
+    dt = (float)elapsed / 1000.0f;
+    speed = chassis_route_runner_diag.commanded_speed_rpm;
+    remaining = (float)resolved_segment.target_steps - progress;
+    if (remaining <= 0.0f || chassis_route_runner_diag.state == CHASSIS_ROUTE_RUNNER_FINISH_RAMP) {
+        chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_FINISH_RAMP;
+        ceiling = 0.0f;
+    } else {
+        reserve = speed * (float)MOTOR_STEPS_PER_REV / 60.0f * dt + 1.0f;
+        ceiling = sqrtf(120.0f * CHASSIS_ROUTE_DECEL_RPM_PER_S *
+                       fmaxf(0.0f, remaining - reserve) / (float)MOTOR_STEPS_PER_REV);
+        ceiling = fminf(route_segment.speed_rpm,
+                        fmaxf(CHASSIS_ROUTE_FINISH_SPEED_RPM, ceiling));
+        if (ceiling < speed) chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_DECELERATE;
+        else if (speed >= route_segment.speed_rpm)
+            chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_RUN_ONCE;
+    }
+    if (speed < ceiling) speed = fminf(ceiling, speed + CHASSIS_ROUTE_ACCEL_RPM_PER_S * dt);
+    else speed = fmaxf(ceiling, speed - CHASSIS_ROUTE_DECEL_RPM_PER_S * dt);
+    if (!ChassisRouteRunner_Submit(heading_w, speed)) {
+        ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_MOTOR_SUBMIT);
+        return;
+    }
+    chassis_route_runner_diag.last_command_ms = now;
+    if (speed == 0.0f && remaining <= 0.0f) {
+        chassis_route_runner_diag.output_zero_ms = now;
+        chassis_route_runner_diag.state_started_ms = now;
+        chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_OUTPUT_SETTLE;
+        ChassisHeading_EndMotion();
+    }
+}
+
+/** @brief 推进单段；正常减速与故障立即停车分开，主循环不被延时阻塞。 */
 void ChassisRouteRunner_Service(void)
 {
     uint32_t now = HAL_GetTick();
-    float heading_w = 0.0f;
-    float directed_steps;
-
+    float heading_w, progress;
     switch ((ChassisRouteRunnerState)chassis_route_runner_diag.state) {
     case CHASSIS_ROUTE_RUNNER_BOOT_SAFE:
-        /* 上电第一拍只确认全停，再进入传感器稳定窗口。 */
         Chassis_Stop();
-        if (route_segment_present == 0U) {
+        if (!route_segment_present) {
             ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_INVALID_ARGUMENT);
             break;
         }
         chassis_route_runner_diag.state_started_ms = now;
         chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_STABILIZE;
         break;
-
     case CHASSIS_ROUTE_RUNNER_STABILIZE:
-        /* 电机持续失能；只等待IMU建零和最短稳定时间。 */
-        Chassis_Stop();
-        if ((uint32_t)(now - chassis_route_runner_diag.state_started_ms) >=
-            CHASSIS_ROUTE_START_TIMEOUT_MS) {
+        if (now - chassis_route_runner_diag.state_started_ms >= CHASSIS_ROUTE_START_TIMEOUT_MS)
             ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_IMU_NOT_READY);
-            break;
-        }
-        if ((uint32_t)(now - chassis_route_runner_diag.state_started_ms) <
-            CHASSIS_ROUTE_STABILIZE_MS || imu_ms901m_diag.zero_ready == 0U) {
-            break;
-        }
-        ChassisRouteRunner_Start();
+        else if (now - chassis_route_runner_diag.state_started_ms >= CHASSIS_ROUTE_STABILIZE_MS &&
+                 imu_ms901m_diag.zero_ready) ChassisRouteRunner_Start();
         break;
-
     case CHASSIS_ROUTE_RUNNER_START_RAMP:
     case CHASSIS_ROUTE_RUNNER_RUN_ONCE:
-        /* 先判断距离/超时，再消费新航向更新；任一失败都统一停车。 */
-        directed_steps = ChassisRouteRunner_UpdateProgress();
-        if (directed_steps >= (float)resolved_segment.target_steps) {
-            ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_COMPLETE);
-            break;
-        }
-        if (chassis_route_runner_diag.expected_run_ms == 0U ||
-            (uint32_t)(now - chassis_route_runner_diag.run_started_ms) >=
-            chassis_route_runner_diag.expected_run_ms +
-            CHASSIS_ROUTE_RUN_TIMEOUT_MARGIN_MS) {
+    case CHASSIS_ROUTE_RUNNER_DECELERATE:
+    case CHASSIS_ROUTE_RUNNER_FINISH_RAMP:
+        progress = ChassisRouteRunner_UpdateProgress();
+        if (!chassis_route_runner_diag.expected_run_ms || now - chassis_route_runner_diag.run_started_ms >=
+            chassis_route_runner_diag.expected_run_ms + CHASSIS_ROUTE_RUN_TIMEOUT_MARGIN_MS) {
             ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_TIMEOUT);
             break;
         }
-        if (ChassisHeading_Compute(&heading_w) == 0U) {
+        if (!ChassisHeading_Compute(&heading_w)) {
             ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_HEADING_FAULT);
             break;
         }
-        if (chassis_heading_diag.control_updates !=
-            last_applied_control_update) {
-            const float speed_scale = ChassisRouteRunner_StartRampScale(now);
-            if (ChassisRouteRunner_Submit(heading_w, speed_scale) == 0U) {
-                ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_MOTOR_SUBMIT);
-                break;
-            }
-            chassis_route_runner_diag.last_heading_w_rpm = heading_w * speed_scale;
-            chassis_route_runner_diag.last_base_speed_scale = speed_scale;
-            chassis_route_runner_diag.command_submissions++;
-            last_applied_control_update = chassis_heading_diag.control_updates;
-        }
-        if (chassis_route_runner_diag.state == CHASSIS_ROUTE_RUNNER_START_RAMP &&
-            ChassisRouteRunner_StartRampScale(now) >= 1.0f) {
-            chassis_route_runner_diag.state = CHASSIS_ROUTE_RUNNER_RUN_ONCE;
-            chassis_route_runner_diag.state_started_ms = now;
-        }
+        ChassisRouteRunner_UpdateSpeed(now, progress, heading_w);
         break;
-
+    case CHASSIS_ROUTE_RUNNER_OUTPUT_SETTLE:
+        (void)ChassisRouteRunner_UpdateProgress();
+        if (now - chassis_route_runner_diag.output_zero_ms >= CHASSIS_ROUTE_OUTPUT_SETTLE_MS)
+            ChassisRouteRunner_Stop(CHASSIS_ROUTE_STOP_COMPLETE);
+        break;
     case CHASSIS_ROUTE_RUNNER_STOP_LATCHED:
     default:
-        /* 终态不自动跳回启动态；循环只重复保证四轮全停。 */
-        Chassis_Stop();
         break;
     }
 }
