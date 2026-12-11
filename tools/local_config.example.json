@@ -1,0 +1,14 @@
+{
+  "openocd": "PATH/TO/openocd.exe",
+  "plugins": "PATH/TO/STM32CubeIDE/plugins",
+  "dap_options": [
+    "-f",
+    "interface/cmsis-dap.cfg",
+    "-c",
+    "adapter serial YOUR_PROBE_SERIAL",
+    "-c",
+    "transport select swd",
+    "-f",
+    "target/stm32f4x.cfg"
+  ]
+}

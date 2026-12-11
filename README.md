@@ -1,67 +1,67 @@
-# Transport-Car
+# Transport-Car｜搬运车集成工程
 
-工创赛搬运车项目。当前可获取的是 **STM32F407 底盘调试基线**，CubeIDE 工程名为 **Transfer Car**。
+STM32F407VETx / STM32CubeIDE 1.19.0，工程名Transfer Car。
+main保存当前可构建的集成固件；chassis、arm、vision供对应负责人开发，经过PR再合入main。
+先看[核心代码地图](Core/README.md)，协作流程见[开发与PR指南](CONTRIBUTING.md)，群内实操说明见[队伍指引](docs/TEAM_GUIDE.md)。
 
-**[进入当前完整工程 → chassis](https://github.com/XCiscoding/Transport-Car/tree/chassis)** · **[详细构建、参数与测试说明](https://github.com/XCiscoding/Transport-Car/blob/chassis/README.md)**
+## 当前包含什么
 
-`main` 当前只放这份导航首页，直接下载 main 不会得到固件。请按下方方式获取开发分支。
+底盘单轴厘米路线、四轮STEP/DIR/EN、MS901M航向、加减速与停止保护、独立脉冲/IMU/HOLD诊断。
+已加入UART4/PC10、115200 TX-only的低频GCS1结果输出，协议说明见[回传说明](docs/TELEMETRY.md)。
+软件验证不等于接线、板上映像、距离、载荷或实车停车通过；扫码、屏幕、K230识别和本队机构尚未实现。
+默认源码：上电或每次复位后等待IMU稳定，执行X+20cm、25RPM一次，完成或失败锁停；不是等待电脑发启动。
+当前X_CAL=0.85、Y_CAL=0.9、航向P=1.2只是源码值，距离校准仍待实测。
 
-## 获取代码与编译
+## 获取与构建
 
-验证环境：**Windows + STM32CubeIDE 1.19.0**。工程目录与 CubeIDE 工作区使用纯英文路径，例如 `E:/STM32/Transport-Car`；中文目录本轮在链接阶段失败。不需要连接开发板即可编译。
+使用自己的GitHub账号加入协作，收到新版可用通知后克隆；工程及CubeIDE工作区使用纯英文路径。
 
-1. 用自己的 GitHub 账号登录，按需接受协作者邀请。
-2. 打开 [chassis 分支](https://github.com/XCiscoding/Transport-Car/tree/chassis)，点击 Code → Download ZIP，解压到英文路径；也可用下面的 Git 命令。
-3. 在 CubeIDE 选择 File → Import → General → Existing Projects into Workspace，选代码根目录，导入 **Transfer Car**。
-4. 选择 **Debug**，先执行 Project → Clean，再 Build Project。产物为 `Debug/Transfer Car.elf`。**Release** 配置可按同样步骤构建。
+~~~sh
+git clone https://github.com/XCiscoding/Transport-Car.git
+cd Transport-Car
+~~~
 
-```sh
-git clone --branch chassis --single-branch https://github.com/XCiscoding/Transport-Car.git
-```
+CubeIDE：File → Import → General → Existing Projects into Workspace，导入仓库根目录Transfer Car。
+Clean后分别构建Debug/Release，输出Debug/Transfer Car.elf、Release/Transfer Car.elf。
+已验证环境Windows + CubeIDE 1.19.0；中文链接路径、Linux/macOS构建不作为已验证能力。
+不要直接Generate Code：当前.ioc未完整描述手写TIM/UART等初始化。
+必要.project/.cproject/.settings、makefile.init/targets、启动/链接文件及HAL/CMSIS必须一起保留。
 
-本工程保留手写外设初始化；不要直接按 `.ioc` Generate Code 覆盖现有源码。构建、测试的完整依赖与已知限制见[工程 README](https://github.com/XCiscoding/Transport-Car/blob/chassis/README.md)。
+## 目录与调参入口
 
-## 当前代码框架
-
-```mermaid
-flowchart TD
-    A["main.c · 硬件初始化与主循环"] --> B["chassis_app.c · 初始化与单次运行调度"]
-    B --> C["mission.c · 路线表与任务推进"]
-    C --> D["chassis_move.c · 单轴厘米移动接口"]
-    D --> E["chassis_route_runner.c · 加减速、进度、超时与停车"]
-    E --> F["chassis.c · 四轮混控"]
-    F --> G["motor.c · STEP / DIR / EN 输出"]
-    H["IMU + chassis_heading.c · 航向纠偏"] --> E
-    I["chassis_route.c + chassis_distance.c · 方向与脉冲里程换算"] --> E
-```
-
-实现位于 `Core/Src/`，接口与配置位于 `Core/Inc/`；`Drivers/` 是 HAL/CMSIS，`tests/` 是离线测试，`tools/` 是调试台工具。工程配置、启动文件、链接脚本、构建补充文件、测试和工具均已随基线提交。
-
-| 要做什么 | 主要入口 |
+| 位置 | 职责 |
 | --- | --- |
-| 修改路线方向、距离、速度 | `Core/Src/mission.c` 的 `route_test_plan[]` |
-| 选择运行档 | `Core/Inc/main.h` 的 `APP_PROFILE_*` |
-| 修改轮径、距离系数、加减速与时序 | `Core/Inc/chassis_config.h` |
-| 航向控制 | `Core/Src/chassis_heading.c` / `Core/Inc/chassis_heading.h` |
-| 查电机引脚与极性 | `Core/Inc/motor_board_config.h` |
+| Core/Src、Inc、Startup | 平台入口、系统/中断、启动 |
+| Core/Modules/app | 一次启动门、路线表、任务推进和结果回传 |
+| Core/Modules/chassis | 厘米移动、距离、航向、路线运行器 |
+| Core/Modules/motor、imu、control | 电机执行、IMU、PID |
+| Core/Modules/bench | 独立诊断应用 |
+| Drivers | 厂商HAL/CMSIS及许可证 |
+| tests | 真实模块及跨模块离线合同，不纳入STM32源码收集 |
+| tools | 电脑侧下载/回读工具及本机配置示例 |
 
-## 分支与协作
+路线方向/距离/速度只改Core/Modules/app/mission.c的route_test_plan[]。
+轮径、XY系数、时序在chassis/chassis_config.h；航向参数在chassis/chassis_heading.h；
+引脚/极性在motor/motor_board_config.h。Inc/main.h编译前恰选一个运行档，默认CM_ROUTE_TEST。
+后续机构代码放Core/Modules/arm；STM32视觉通信/扫码/显示放Core/Modules/vision的camera/scan/screen；
+K230程序独立放根目录camera。上述待接入目录不代表已有实现，新增时附模块README和验证。
 
-| 分支 | 用途与当前状态 |
-| --- | --- |
-| [main](https://github.com/XCiscoding/Transport-Car/tree/main) | 导航首页；不作为固件导入目录 |
-| [chassis](https://github.com/XCiscoding/Transport-Car/tree/chassis) | 已发布的完整底盘调试工程；当前基线为 [c17a10c](https://github.com/XCiscoding/Transport-Car/commit/c17a10c7da970c0608279628300a1d53a12e02fa) |
-| [arm](https://github.com/XCiscoding/Transport-Car/tree/arm) | 机械臂开发分支，从 c17a10c 创建；保留完整工程，机械臂代码未在本次验收 |
-| [vision](https://github.com/XCiscoding/Transport-Car/tree/vision) | 视觉开发分支，从 c17a10c 创建；保留完整工程，视觉尚未跑通 |
+## 离线测试与本机工具
 
-三个开发分支起步使用同一套完整工程，分支名表示主要分工，不表示只包含该模块。机械臂入口为 `arm_tune*`、`arm_grasp_*`，视觉入口为 `vision*`；当前默认运行档不启用它们。各模块独立提交和审核，改共享接口、引脚或默认运行档前先对齐；整车集成另行收敛，不直接把整个模块分支合并进只放首页的 main。
+先复制tools/local_config.example.json为tools/local_config.json，填写实际IDE工具链位置与自己的探针设置。
+本机配置和编译器扫描缓存不提交；不要删除保留构建环境修复的org.eclipse.cdt.core.prefs。
+完整测试中的构建/工具合同需要该IDE工具链配置，但不会打开探针或串口。先构建Debug，再运行：
 
-机械臂/视觉队友将上面的克隆命令分别改为 `--branch arm` 或 `--branch vision` 即可获取各自起始工程。
+~~~sh
+python -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
+~~~
 
-## 已验证与使用边界
+本版有36项默认合同，覆盖真实app+mission冷启动、复位、完成不循环、失败锁停及电机/航向/回传/下载入口。
+两工具--dry-run不打开设备。实际下载/复位会涉及默认自动运行，需按现场测试卡另行确认。
+原地图上位机目前在独立项目工作区，本次未把页面/后台/真实数据混入固件仓库；构建不依赖该上位机。
 
-发布基线 c17a10c 已通过 **45 项离线测试**，CubeIDE **Debug/Release 干净构建均 0 错误、0 警告**。这是软件验证，整车实物效果仍待现场验收。
+## 代码来源与使用边界
 
-**当前默认固件上电或每次复位后，会等待 IMU 稳定并自动执行一次 X+20 cm、25 RPM，随后停止，不循环。** 正常停车先减速，故障进入保护停止。距离来自输出 STEP 估计，实际轮向、走距、停稳和轮径系数仍需核实；不要按旧按键启动说明操作。
-
-下载启动项已使用当前工程相对路径，但下载/回读脚本的 OpenOCD、探针序列号等仍属原调试台配置。换机器先核对，勿直接点击运行。视觉、机械臂联动和通用上位机运行时调控不作为本版已完成能力。
+保留main/chassis历史，在当前树清除旧PCA9685五关节抓球与旧视觉实验。纯参考留历史，不作为本队已接入模块。
+移植、克隆或交接先核硬件、业务、依赖及验证入口，同时清理文件、内部代码、运行档、配置、测试和说明。
+必要依赖、诊断和保护不按未启用直接删除。源码、构建、烧录、物理效果分别记录。

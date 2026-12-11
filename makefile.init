@@ -1,0 +1,3 @@
+# Use Windows command syntax and propagate each recipe failure.
+SHELL := cmd.exe
+.SHELLFLAGS := /c
